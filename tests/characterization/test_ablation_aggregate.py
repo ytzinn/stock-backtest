@@ -13,13 +13,15 @@ from pathlib import Path
 
 import pytest
 
+from backtest.artifact_io import read_json, stems
 from backtest.engine import _calc_turnover
 
 BASELINE_DIR  = Path(__file__).resolve().parents[2] / 'tests' / 'baselines'
 SELECTION_DIR = BASELINE_DIR / 'selection'
 AGGREGATE_DIR = BASELINE_DIR / 'aggregate'
 
-TAGS = sorted(p.stem for p in SELECTION_DIR.glob('*.json')) if SELECTION_DIR.exists() else []
+# 압축본(.json.gz)도 함께 훑는다 — 빠뜨리면 0건을 돌고도 초록불이 된다.
+TAGS = stems(SELECTION_DIR, '.json')
 
 
 def _recompute_gross_return(holdings: list[dict]) -> float:
@@ -47,8 +49,8 @@ def _recompute_gross_return(holdings: list[dict]) -> float:
 
 
 def _load(tag: str) -> tuple[dict, dict]:
-    selection = json.loads((SELECTION_DIR / f'{tag}.json').read_text(encoding='utf-8'))
-    aggregate = json.loads((AGGREGATE_DIR / f'{tag}.json').read_text(encoding='utf-8'))
+    selection = read_json(SELECTION_DIR / f'{tag}.json')
+    aggregate = read_json(AGGREGATE_DIR / f'{tag}.json')
     return selection, aggregate
 
 

@@ -12,6 +12,7 @@ SPEC_12 v0.3.1 — 모멘텀 판정 기준 고도화 (신규 배관).
 from __future__ import annotations
 
 import json
+from backtest import artifact_io
 import logging
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
@@ -540,17 +541,15 @@ class MomentumCriterionFilter:
             'n_rejected':          sum(1 for r in diagnostics.values() if not r.passed),
             'data_status_counts':  status_counts,
         }
-        existing = []
-        if summary_path.exists():
-            try:
-                existing = json.loads(summary_path.read_text(encoding='utf-8'))
-            except json.JSONDecodeError:
-                log.warning(f'[{self.tag}] 진단 파일 손상 — 새로 시작: {summary_path}')
-                existing = []
-        existing.append(record)
-        summary_path.write_text(
-            json.dumps(existing, ensure_ascii=False, indent=2, default=str), encoding='utf-8',
-        )
+        # 진단 파일은 **압축해 쓴다.** 구조가 반복적이라 2~4% 로 줄고, 소비처는
+        # artifact_io 가 압축 여부를 가려 주므로 아무것도 몰라도 된다.
+        try:
+            existing = artifact_io.read_json(summary_path) or []
+        except json.JSONDecodeError:
+            log.warning(f'[{self.tag}] 진단 파일 손상 — 새로 시작: {summary_path}')
+            existing = []
+        existing.append(json.loads(json.dumps(record, default=str)))
+        artifact_io.write_json(summary_path, existing, compress=True)
 
 
 def build_momentum_criterion_filter(config: dict) -> MomentumCriterionFilter:

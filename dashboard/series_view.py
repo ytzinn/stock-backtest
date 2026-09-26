@@ -18,6 +18,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from backtest.ablation import ABLATION_CONFIGS, build_ablation_pipeline
+from backtest.artifact_io import read_json
 from dashboard.artifacts import ArtifactCatalog
 from dashboard.series import CALENDAR_VARIANTS, Series, SeriesSpec
 
@@ -803,11 +804,11 @@ def momentum_diagnostics(tag: str, mc_dir: Path | None = None) -> list[dict]:
     현행이 맞다는 것은 산출물로 확인했다 — 채택안 구간 CSV 의 `momentum_passed` 와
     **23/23 일치**한다(처음 출현은 2/23). `tests/integrity` 가 그 대조를 계속 지킨다.
     """
-    path = (mc_dir or MC_DIR) / f'{tag}_diagnostics_summary.json'
-    if not path.exists():
+    raw = read_json((mc_dir or MC_DIR) / f'{tag}_diagnostics_summary.json')
+    if raw is None:
         return []
     rows: dict[str, dict] = {}
-    for r in json.loads(path.read_text(encoding='utf-8')):
+    for r in raw:
         rows[r['rebalance_date']] = r          # 뒤에 나온 것이 이긴다
     return [rows[d] for d in sorted(rows)]
 
@@ -818,10 +819,9 @@ def diagnostics_provenance(tag: str, mc_dir: Path | None = None) -> dict:
     `run_at`·실행 id 가 없어서 몇 번째 실행인지 알 수 없다 — 겹친 횟수만 셀 수 있다.
     TAPE-ASYNC(홀딩스 tape 에 생성 시각·코드 SHA 가 없다)와 같은 종류의 계보 결손이다.
     """
-    path = (mc_dir or MC_DIR) / f'{tag}_diagnostics_summary.json'
-    if not path.exists():
+    raw = read_json((mc_dir or MC_DIR) / f'{tag}_diagnostics_summary.json')
+    if raw is None:
         return {}
-    raw = json.loads(path.read_text(encoding='utf-8'))
     dates = [r['rebalance_date'] for r in raw]
     return {'entries': len(raw), 'dates': len(set(dates)),
             'overlaps': round(len(raw) / max(len(set(dates)), 1), 1)}

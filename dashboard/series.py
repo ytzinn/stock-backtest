@@ -772,7 +772,10 @@ SERIES: tuple[SeriesSpec, ...] = (
         # 이 축은 기준별 **성적**만 보여줬다. 성적이 신호에서 온 것인지 유니버스가
         # 좁아져서 온 것인지는 커버리지를 봐야 갈리는데, 그 진단 26개가 화면 밖에
         # 있었다 (도달범위 측정, 2026-08-16).
+        # `.json` 과 `.json.gz` 를 **둘 다** 등록한다. 진단물은 압축해 쓰지만(2~4%),
+        # 과거 비압축본이 남아 있는 워크트리도 있어 한쪽만 적으면 도달 불가로 잡힌다.
         paths=('experiments/momentum_criteria/*_diagnostics_summary.json',
+               'experiments/momentum_criteria/*_diagnostics_summary.json.gz',
                'experiments/momentum_criteria/MC0_manifest.json',
                'experiments/momentum_criteria/MC0_manifest.md'),
         renderer='momentum_coverage',
