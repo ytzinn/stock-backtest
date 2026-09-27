@@ -194,3 +194,26 @@ issues:
     summary: 할인율 r 이 고정값이라 출처가 불명확하고, 저금리 구간에서 기업가치를 과대 추정할
              위험이 있다. 민감도 분석 미실시.
     ref: docs/설계/SPEC_04_models.md
+
+  - id: PIT-A
+    status: open
+    severity: high
+    summary: FY/H1 사업연도를 보고서명의 (YYYY.MM) 이 아니라 접수월로 분류한다. 전년도
+             사업보고서의 사후 정정분이 7월 이후 접수되면 당해 연도 FY 로 들어가
+             financials_pit.available_from(= MIN(rcept_dt)) 이 결산기말보다 앞서는 행이 생긴다.
+             분기보고서는 이미 (YYYY.MM) 기준으로 고쳐져 있고 FY/H1 만 남았다.
+             발견 경위 DATA_PROBE_02b (research/disclosure-events, 6ac0621).
+             의심 위치 ingest/dart_ingest.py _upsert_disclosures 의 연도 역산 분기,
+             pit_loader.resolve_dates. 수정 보류 — 영향 진단(diag/pit-fy-h1) 선행.
+    ref: docs/설계/DIAG_PIT_FYH1_prereg.md
+
+  - id: PIT-B
+    status: open
+    severity: high
+    summary: Q1/Q3 에는 정정 추적이 없다. disclosures.is_amendment 표시와 original_amount 가
+             비어 있어, 값은 정정 후 최종본인데 available_from 은 최초 제출일로 붙는다.
+             발견 경위 DATA_PROBE_02b (research/disclosure-events, 6ac0621).
+             의심 위치 ingest/amendment_checker.py 대상 조건(FY/H1 한정),
+             disclosures.is_amendment 산출 경로, pit_loader.resolve_dates.
+             수정 보류 — 영향 진단(diag/pit-fy-h1) 선행.
+    ref: docs/설계/DIAG_PIT_FYH1_prereg.md
