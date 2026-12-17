@@ -3,6 +3,9 @@
 
     python -m ingest.data_freshness before --state /tmp/x.json        # 수집 전 기준점 저장
     python -m ingest.data_freshness after  --state /tmp/x.json --end 20261216 [--error "..."]
+    python -m ingest.data_freshness scan   --from 20260717 --end 20260907        # 구간 결측 검사 (읽기만)
+
+price_history 유효 시작일 = PRICE_VALID_FROM (2014-02-14, pykrx 지평). 그 이전 결측은 오류가 아니다.
 
 after 는 JSON 을 쓰고, 알림이 필요한 줄을 stdout 에 출력한다 (없으면 빈 출력 → 알림 없음):
   - 오류가 있었다
@@ -22,6 +25,7 @@ from pathlib import Path
 from ingest.calendar_kr import previous_session, sessions
 from ingest.connection import db_conn
 from ingest.krx_ohlcv import today_kst
+from ingest.price_ingest import PRICE_VALID_FROM
 
 OUT = Path(__file__).resolve().parents[1] / 'status' / 'data_freshness.json'
 
@@ -37,6 +41,27 @@ TABLES = (
 )
 
 
+def scan_gaps(cur, start: date, end: date) -> list[tuple]:
+    """start~end 전 구간 결측 검사 (스냅샷에 상장 행이 있는데 price_history 행이 없는 활성 종목·날짜, 활성 보류 제외).
+
+    PRICE_VALID_FROM(2014-02-14, pykrx 지평) 이전은 제외한다. 거래량은 krx_daily_ohlcv 에 있을 때만 붙는다.
+    반환: (ticker, date, volume|None)
+    """
+    cur.execute(
+        """
+        SELECT s.ticker, s.date, k.volume FROM krx_daily_snapshot s
+        JOIN stocks st ON st.ticker = s.ticker AND st.is_excluded = FALSE
+        LEFT JOIN krx_daily_ohlcv k ON k.ticker = s.ticker AND k.date = s.date
+        WHERE s.date BETWEEN %s AND %s AND s.date >= %s
+          AND NOT EXISTS (SELECT 1 FROM price_history p WHERE p.ticker = s.ticker AND p.date = s.date)
+          AND NOT EXISTS (SELECT 1 FROM price_hold h WHERE h.ticker = s.ticker AND h.resolved_at IS NULL)
+        ORDER BY 1, 2
+        """,
+        (start, end, PRICE_VALID_FROM),
+    )
+    return cur.fetchall()
+
+
 def price_gaps_on(cur, d: date) -> list[str]:
     """d 에 KRX 거래(거래량 > 0)가 있는데 price_history 행이 없는 활성 종목 (활성 보류 제외).
 
@@ -47,12 +72,12 @@ def price_gaps_on(cur, d: date) -> list[str]:
         """
         SELECT k.ticker FROM krx_daily_ohlcv k
         JOIN stocks s ON s.ticker = k.ticker AND s.is_excluded = FALSE
-        WHERE k.date = %s AND k.volume > 0
+        WHERE k.date = %s AND k.date >= %s AND k.volume > 0
           AND NOT EXISTS (SELECT 1 FROM price_history p WHERE p.ticker = k.ticker AND p.date = k.date)
           AND NOT EXISTS (SELECT 1 FROM price_hold h WHERE h.ticker = k.ticker AND h.resolved_at IS NULL)
         ORDER BY k.ticker
         """,
-        (d,),
+        (d, PRICE_VALID_FROM),
     )
     return [r[0] for r in cur.fetchall()]
 
@@ -148,11 +173,25 @@ def after(state_path: str, end: date, errors: list[str]) -> list[str]:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument('phase', choices=['before', 'after'])
-    ap.add_argument('--state', required=True)
+    ap.add_argument('phase', choices=['before', 'after', 'scan'])
+    ap.add_argument('--state', default=None)
+    ap.add_argument('--from', dest='start', default=None, help='scan: YYYYMMDD')
     ap.add_argument('--end', default=None)
     ap.add_argument('--error', action='append', default=[])
     a = ap.parse_args()
+    if a.phase == 'scan':
+        st = datetime.strptime(a.start, '%Y%m%d').date()
+        en = datetime.strptime(a.end, '%Y%m%d').date()
+        with db_conn() as conn:
+            rows = scan_gaps(conn.cursor(), st, en)
+        by: dict = {}
+        for t, d_, v in rows:
+            by.setdefault(t, []).append((d_, v))
+        print(f'결측 {len(rows)}쌍, {len(by)}종목 ({st}~{en}, 유효 시작 {PRICE_VALID_FROM})')
+        for t, xs in by.items():
+            print(t, len(xs), xs[0][0], xs[-1][0], '거래>0', sum(1 for _, v in xs if v), '정지0', sum(1 for _, v in xs if v == 0),
+                  '거래량미상', sum(1 for _, v in xs if v is None))
+        return
     if a.phase == 'before':
         before(a.state)
         return

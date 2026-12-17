@@ -36,6 +36,9 @@ configure_logging('price.log')
 log = logging.getLogger(__name__)
 
 DEFAULT_START = '20140101'
+#: price_history 유효 시작일 = pykrx 지평 (2014-02-14 이전은 소스가 주지 않는다 — CLAUDE.md 데이터 지평).
+#: 결측 검사는 이 날짜 이전을 오류로 보지 않는다 (2026-12-17 사용자 승인).
+PRICE_VALID_FROM = date(2014, 2, 14)
 #: KRX 공식 경로가 price_history 의 원천이 되는 첫 날. 이 날짜 이후 행만 'krx_official' 로 교체 가능.
 KRX_OFFICIAL_FROM = date(2026, 9, 14)
 
@@ -284,7 +287,29 @@ def apply_day(cur, d: date, prev_d: date) -> dict:
         K.add_hold(cur, t, d, reason, detail)
         log.warning(f'{t} {d} 보류 ({reason}): {detail}')
     rows = []
+    cur.execute("SELECT ticker, MAX(date) FROM price_history WHERE ticker = ANY(%s) GROUP BY 1",
+                (plan['insert'],))
+    last_ph = dict(cur.fetchall())
     for t in plan['insert']:
+        if t in have and last_ph.get(t) is not None and last_ph[t] < prev_d:
+            # 꼬리 결측: 이력이 전 거래일보다 먼저 끊겼다 (2026-12-17 0011T0 — stocks 에서 빠졌다가 재등록).
+            # 오늘 행만 붙이면 그 사이가 조용히 비므로, 같은 원천으로 빈 날을 채우거나 보류한다.
+            gap_days = sessions(last_ph[t] + timedelta(days=1), d)
+            s = K.load_series(cur, t, gap_days[0], d)
+            anchor = K.load_series(cur, t, last_ph[t], last_ph[t])
+            if not anchor or [r['date'] for r in s] != gap_days:
+                K.add_hold(cur, t, gap_days[0], 'gap',
+                           f'price_history {last_ph[t]} 이후 공백, krx_daily_ohlcv 원본 부족 — scripts/fill_price_gaps.py')
+                log.warning(f'{t} 꼬리 결측 {gap_days[0]}~{d} — 원본 부족으로 보류')
+                continue
+            ev = K.detect_events([*anchor, *s], sessions(last_ph[t], d))
+            if ev:
+                K.add_hold(cur, t, gap_days[0], 'gap',
+                           f'공백 구간 안 수정 이벤트 {[(str(e.date), str(e.factor)) for e in ev]}')
+                continue
+            rows.extend(K.adjust_series(s, []))
+            log.info(f'{t} 꼬리 결측 {len(s)}일 채움 ({gap_days[0]}~{d})')
+            continue
         if t in have:
             rows.append(K.adjust_series([today[t]], [])[0])
             continue
