@@ -36,7 +36,9 @@ def detect_targets(cur) -> list[tuple[str, str, int, str, str]]:
     재수집 대상 (ticker, corp_code, year, report_type, fs_div) 목록 반환.
 
     조건:
-      1. 정정공시가 현재 available_from 이후에 존재 — 정정 내용이 아직 미반영
+      1. 정정공시(is_amendment)가 현재 available_from 이후에 존재 — 정정 내용이 아직 미반영
+         `[2026-12-17]` 설계서 v1 §3.4: Q1·Q3 포함, 정정 판정은 report_nm LIKE '%정정%' 대신
+         is_amendment ([첨부추가] 는 정정 아님 — dart_ingest.AMENDMENT_PREFIXES)
       2. fallback_used=TRUE — 원본 공시 없이 가상 날짜로 기록, 실제 공시 여부 재확인 필요
     """
     cur.execute(
@@ -63,9 +65,9 @@ def detect_targets(cur) -> list[tuple[str, str, int, str, str]]:
           AND fp.year        = d.year
           AND fp.report_type = d.report_type
           AND fp.fs_div      = fp_fs.fs_div
-        WHERE d.report_nm LIKE '%정정%'
+        WHERE d.is_amendment
           AND d.year IS NOT NULL
-          AND d.report_type IN ('FY', 'H1')
+          AND d.report_type IN ('FY', 'H1', 'Q1', 'Q3')
           AND s.corp_code IS NOT NULL
           AND (
             fp.available_from < d.rcept_dt

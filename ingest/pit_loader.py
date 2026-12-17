@@ -10,6 +10,7 @@ import logging
 from datetime import date
 
 from ingest.connection import db_conn
+from ingest.fin_rewrite import REWRITE_REASONS, check_rewrite
 from ingest.logging_config import configure_logging
 
 configure_logging('pit.log')
@@ -24,6 +25,13 @@ FALLBACK_OFFSET = {
 }
 
 
+# 제출기한 연장신고서(`사업보고서제출기한연장신고서 (2023.12)` 등)는 재무제표가 없는 공시다.
+# 같은 기간 키로 분류되므로 MIN(rcept_dt) 에 들어가면 실제 보고서보다 **이른** 날이
+# available_from 이 된다(룩어헤드). 그 정정(`[기재정정]…연장신고서`)이 amendment_from 을
+# 만드는 것도 막는다. `[2026-12-17]` 운영 DB: FY 287·H1 12·Q3 1행. report_nm NULL 은 남긴다.
+NOT_EXTENSION_SQL = "COALESCE(report_nm, '') NOT LIKE '%%연장신고서%%'"
+
+
 def resolve_dates(cur, ticker: str, year: int,
                   report_type: str) -> tuple[date, 'date | None', bool]:
     """
@@ -32,6 +40,9 @@ def resolve_dates(cur, ticker: str, year: int,
       amendment_from  = **정정공시(is_amendment=TRUE) 중 MAX(rcept_dt)**, 단 최초 공개일보다
                         뒤일 때만. 정정이 없으면 None.
       fallback_used   = True if disclosures 없어 법정마감+5일 사용
+      ※ 제출기한 연장신고서는 두 날짜 산출에서 뺀다 (NOT_EXTENSION_SQL).
+      ※ 묶음 키 `disclosures.year` 는 2026-12-17 부터 보고서명 기간 연도다 (PIT-A,
+        dart_ingest.disclosure_key_year). 기존 행은 scripts/pit_reclassify_disclosures.py.
 
     ⚠ PIT-AMEND-002 (2026-07-12 수정): 종전에는 `MAX(rcept_dt) if MAX > MIN`으로
     **is_amendment를 보지 않고** 계산했다. 그래서 같은 보고서에 공시 행이 2개 이상이기만
@@ -50,6 +61,7 @@ def resolve_dates(cur, ticker: str, year: int,
                MAX(rcept_dt) FILTER (WHERE is_amendment)
         FROM disclosures
         WHERE ticker = %s AND year = %s AND report_type = %s
+          AND """ + NOT_EXTENSION_SQL + """
         """,
         (ticker, year, report_type),
     )
@@ -66,11 +78,35 @@ def resolve_dates(cur, ticker: str, year: int,
     return fb_date, None, True
 
 
-def build_financials_pit(ticker: str | None = None) -> None:
+def source_rcept_no(cur, ticker: str, year: int, report_type: str) -> str | None:
+    """기간 키의 출처 접수번호 = **비정정 최초 공시** (없으면 최초 공시).
+
+    §1-1 (2026-12-17): 종전에는 ORDER BY 없이 LIMIT 1 이라 무작위였다 (진단 §1-1).
+    값의 출처가 아니라 '그 기간 원 공시'를 가리킨다 — amount 는 최신 정정 반영본이다.
     """
-    financials 테이블 → financials_pit 변환.
+    cur.execute(
+        """
+        SELECT rcept_no FROM disclosures
+        WHERE ticker = %s AND year = %s AND report_type = %s
+          AND """ + NOT_EXTENSION_SQL + """
+        ORDER BY COALESCE(is_amendment, FALSE), rcept_dt, rcept_no
+        LIMIT 1
+        """,
+        (ticker, year, report_type),
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def build_financials_pit(ticker: str | None = None, *, rewrite_reason: str) -> None:
+    """
+    financials 테이블 → financials_pit 변환. **기존 행을 다시 쓴다** (ON CONFLICT DO UPDATE).
     fallback_used=TRUE: 법정마감+5일 사용 (룩어헤드 오염 없음, 항상 실제 공시일보다 늦음).
+
+    rewrite_reason: 재무 재작성 허용 경로 (ingest.fin_rewrite.REWRITE_REASONS). 기본값 없음 —
+    DB 에 닿기 전에 검사한다.
     """
+    check_rewrite('build_financials_pit', rewrite_reason)
     with db_conn() as conn:
         cur  = conn.cursor()
         cur2 = conn.cursor()
@@ -99,17 +135,7 @@ def build_financials_pit(ticker: str | None = None) -> None:
         for tkr, corp_code, year, report_type, fs_div in groups:
             avail, amend_from, fallback = resolve_dates(cur2, tkr, year, report_type)
 
-            # rcept_no 첫 번째 값 (source 추적용)
-            cur2.execute(
-                """
-                SELECT rcept_no FROM disclosures
-                WHERE ticker = %s AND year = %s AND report_type = %s
-                LIMIT 1
-                """,
-                (tkr, year, report_type),
-            )
-            rcept_row = cur2.fetchone()
-            rcept_no  = rcept_row[0] if rcept_row else None
+            rcept_no = source_rcept_no(cur2, tkr, year, report_type)
 
             # 해당 그룹의 계정 목록 조회 (original_amount 포함)
             cur2.execute(
@@ -187,12 +213,16 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--ticker', help='단일 종목만 변환')
     parser.add_argument('--check-fallback', action='store_true')
+    parser.add_argument('--rewrite-reason', choices=sorted(REWRITE_REASONS),
+                        help='financials_pit 기존 행 재작성 사유 (필수, ingest.fin_rewrite)')
     args = parser.parse_args()
 
     if args.check_fallback:
         check_fallback_rate()
     else:
-        build_financials_pit(ticker=args.ticker)
+        if not args.rewrite_reason:
+            parser.error('--rewrite-reason 필요 (financials_pit 재빌드는 기존 행을 다시 쓴다)')
+        build_financials_pit(ticker=args.ticker, rewrite_reason=args.rewrite_reason)
 
 
 if __name__ == '__main__':

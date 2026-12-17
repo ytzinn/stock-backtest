@@ -137,41 +137,50 @@ def test_years_needing_disclosures_multi_year_mixed():
 
 
 # ── _classify_disclosure (VERIFY-INGEST-001 회귀 방지) ───────────────────────
+# `[2026-12-17]` 반환 계약 변경 (설계서 PIT-A/B v1 §3.1, 사용자 승인): 종전 2-튜플
+# (report_type, period_year|None) → DisclosureClass. 사업·반기보고서도 보고서명 기간을
+# 돌려준다 (종전 None = 접수월 역산이 PIT-A 원인). 보고서 종류 판정 기대값은 그대로다.
+# 기간·정정 축 전체 표는 tests/oracle/test_pit_ab_oracle.py.
+
+def _rt_py(nm, d):
+    c = _classify_disclosure(nm, d)
+    return c.report_type, c.period_year
+
 
 def test_classify_fy():
-    assert _classify_disclosure('사업보고서 (2023.12)', None) == ('FY', None)
+    assert _rt_py('사업보고서 (2023.12)', None) == ('FY', 2023)
 
 
 def test_classify_h1():
-    assert _classify_disclosure('반기보고서 (2023.06)', None) == ('H1', None)
+    assert _rt_py('반기보고서 (2023.06)', None) == ('H1', 2023)
 
 
 def test_classify_q1_by_period_month_parse():
     """분기보고서 문자열은 Q1/Q3 모두 동일 — (YYYY.MM) 대상월로만 구분된다."""
-    assert _classify_disclosure('분기보고서 (2024.03)', None) == ('Q1', 2024)
+    assert _rt_py('분기보고서 (2024.03)', None) == ('Q1', 2024)
 
 
 def test_classify_q3_by_period_month_parse():
-    assert _classify_disclosure('분기보고서 (2024.09)', None) == ('Q3', 2024)
+    assert _rt_py('분기보고서 (2024.09)', None) == ('Q3', 2024)
 
 
 def test_classify_amendment_prefix_absorbed():
     """[기재정정] 접두는 substring 매칭이라 자동 흡수된다."""
-    assert _classify_disclosure('[기재정정]분기보고서 (2024.09)', None) == ('Q3', 2024)
+    assert _rt_py('[기재정정]분기보고서 (2024.09)', None) == ('Q3', 2024)
 
 
 def test_classify_q1_rcept_fallback_when_parse_fails():
     """(YYYY.MM) 파싱 실패 시 접수일 구간(4~8월)으로 Q1 추정."""
-    assert _classify_disclosure('분기보고서', date(2024, 5, 15)) == ('Q1', None)
+    assert _rt_py('분기보고서', date(2024, 5, 15)) == ('Q1', None)
 
 
 def test_classify_q3_rcept_fallback_when_parse_fails():
     """접수일 구간(10~익2월)으로 Q3 추정."""
-    assert _classify_disclosure('분기보고서', date(2024, 11, 15)) == ('Q3', None)
+    assert _rt_py('분기보고서', date(2024, 11, 15)) == ('Q3', None)
 
 
 def test_classify_unrecognized_returns_none():
-    assert _classify_disclosure('첨부정정신고서', None) == (None, None)
+    assert _rt_py('첨부정정신고서', None) == (None, None)
 
 
 # ── _upsert_financials 누적/구간 fixture (SPEC_13 §4-2b·§8 QG0, M2 확정) ────

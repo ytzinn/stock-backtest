@@ -89,6 +89,14 @@ CREATE TABLE IF NOT EXISTS disclosures (
 CREATE INDEX IF NOT EXISTS idx_disclosures_ticker_year
     ON disclosures (ticker, year, report_type);
 
+-- 5-1. 공시별 보고서 기간 (v14, 설계서 PIT-A/B v1 §3.1). is_amendment 열은 v8 마이그레이션.
+CREATE TABLE IF NOT EXISTS disclosure_periods (
+    rcept_no     TEXT PRIMARY KEY REFERENCES disclosures(rcept_no),
+    period_year  INTEGER,
+    period_month INTEGER,
+    parsed_from  TEXT NOT NULL
+);
+
 -- 6. 일별 주가 OHLCV + 수정주가
 CREATE TABLE IF NOT EXISTS price_history (
     ticker        TEXT    NOT NULL,

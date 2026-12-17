@@ -15,7 +15,7 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import date, datetime
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import requests
 from dotenv import load_dotenv
@@ -589,43 +589,96 @@ def _check_frmtrm_consistency(cur, ticker: str, year: int,
             )
 
 
-def _classify_disclosure(report_nm: str, rcept_date):
-    """공시 report_nm → (report_type, period_year|None).
+# 정정 표시 접두 (2026-12-17 사용자 승인, 설계서 v1 §3.1·부록 A.2).
+#   [기재정정]·[첨부정정] → 정정 (is_amendment=TRUE)
+#   [첨부추가]           → 정정 아님. 접수번호가 원본 보고서 자체이고 같은 기간 앞선 공시가 없다
+#                          (DB 2017년 이후 381건 중 378건, DART 목록 24건 전부).
+AMENDMENT_PREFIXES = frozenset({'기재정정', '첨부정정'})
+NON_AMENDMENT_PREFIXES = frozenset({'첨부추가'})
 
-    VERIFY-INGEST-001 (2026-07-27 서버 DART API 실호출 확정): DART list.json의 분기보고서
-    report_nm은 Q1·Q3 모두 리터럴이 동일한 "분기보고서 (YYYY.MM)"이고 괄호 안 대상월로만
-    구분된다. "1분기보고서"/"3분기보고서" 문자열은 존재하지 않는다.
+_PERIOD_RE = re.compile(r'\((\d{4})\.(\d{2})\)')
+_PREFIX_RE = re.compile(r'^\s*\[([^\]]+)\]')
 
-    - 사업보고서 → FY, 반기보고서 → H1 (기존과 동일. period_year=None → 호출부가 rcept_dt 역산 유지).
-    - 분기보고서 → Q1/Q3. 1순위 (YYYY.MM) 대상월 파싱(.03→Q1, .09→Q3, 12월 결산 가정),
-      파싱 실패 시 rcept_dt 접수 구간 fallback(Q1=4~8월, Q3=10~익2월). 이때 period_year를
-      대상월 파싱값으로 반환해 지연·정정 접수의 연도 오분류를 막는다.
-    - 카테고리 substring 매칭이라 '[기재정정]사업보고서' 등 정정 접두는 자동 흡수된다.
+
+class DisclosureClass(NamedTuple):
+    """공시 보고서명 분류 결과.
+
+    report_type   : 'FY'|'H1'|'Q1'|'Q3'|None
+    period_year   : 보고서명 `(YYYY.MM)` 의 연도 (파싱 실패 시 None)
+    period_month  : 보고서명 `(YYYY.MM)` 의 월 (파싱 실패 시 None)
+    is_amendment  : 접두가 [기재정정]·[첨부정정] 이면 True ([첨부추가] 는 False)
+    amend_kind    : 접두 문자열 ('기재정정'·'첨부정정'·'첨부추가'·기타) 또는 None
+    is_extension  : 제출기한 연장신고서 — 재무제표가 없는 공시. 기간 키의 공개일
+                    (available_from)·정정일(amendment_from) 산출에서 빼야 한다
     """
-    if '사업보고서' in report_nm:
-        return 'FY', None
-    if '반기보고서' in report_nm:
-        return 'H1', None
-    if '분기보고서' not in report_nm:
-        return None, None
+    report_type: Optional[str]
+    period_year: Optional[int]
+    period_month: Optional[int]
+    is_amendment: bool
+    amend_kind: Optional[str]
+    is_extension: bool
 
-    # 분기보고서 — 대상월 (YYYY.MM) 파싱 우선
-    m = re.search(r'\((\d{4})\.(\d{2})\)', report_nm)
-    if m:
-        period_year, period_month = int(m.group(1)), int(m.group(2))
+
+def _classify_disclosure(report_nm: str, rcept_date) -> DisclosureClass:
+    """공시 report_nm → DisclosureClass.
+
+    PIT-A (2026-12-17, 설계서 v1 §3.1): 4개 보고서 모두 보고서명 `(YYYY.MM)` 기간을 우선한다.
+    종전에는 사업·반기보고서의 연도를 **접수월에서 역산**했다(FY: 1~6월 접수 → 전년).
+    그래서 몇 해 뒤에 낸 `[기재정정]사업보고서 (2020.12)` 가 접수 연도 키(2024)로 들어가
+    원래 기간 키의 정정 보호에서 빠졌다 — 진단 A-2 오염의 직접 원인.
+
+    VERIFY-INGEST-001 (2026-07-27): 분기보고서 report_nm 은 Q1·Q3 모두 "분기보고서 (YYYY.MM)"
+    이고 괄호 안 대상월로만 구분된다. 대상월 .03→Q1, .09→Q3 (12월 결산 가정). 그 밖의 월
+    (비12월 결산)이거나 파싱 실패면 접수일 구간 fallback (Q1=4~8월, Q3=10~익2월).
+    """
+    nm = report_nm or ''
+    m = _PREFIX_RE.match(nm)
+    amend_kind = m.group(1).strip() if m else None
+    is_amendment = amend_kind in AMENDMENT_PREFIXES
+    is_extension = '연장신고서' in nm
+
+    pm = _PERIOD_RE.search(nm)
+    period_year = int(pm.group(1)) if pm else None
+    period_month = int(pm.group(2)) if pm else None
+
+    if '사업보고서' in nm:
+        rt = 'FY'
+    elif '반기보고서' in nm:
+        rt = 'H1'
+    elif '분기보고서' in nm:
+        rt = None
         if period_month == 3:
-            return 'Q1', period_year
-        if period_month == 9:
-            return 'Q3', period_year
-        # {3,9} 밖 = 비12월 결산 분기보고서 → §5-6(VERIFY-INGEST-004)에서 별도 처리
-    # 파싱 실패/비표준 — rcept_dt 접수 구간 fallback (stock-analysis _REPRT_DATE_RANGES 이식)
-    if rcept_date is not None:
-        mo = rcept_date.month
-        if 4 <= mo <= 8:
-            return 'Q1', None
-        if mo >= 10 or mo <= 2:
-            return 'Q3', None
-    return None, None
+            rt = 'Q1'
+        elif period_month == 9:
+            rt = 'Q3'
+        elif rcept_date is not None:
+            # {3,9} 밖(비12월 결산) 또는 파싱 실패 — 접수 구간 fallback
+            mo = rcept_date.month
+            if 4 <= mo <= 8:
+                rt = 'Q1'
+            elif mo >= 10 or mo <= 2:
+                rt = 'Q3'
+    else:
+        rt = None
+    return DisclosureClass(rt, period_year, period_month, is_amendment, amend_kind, is_extension)
+
+
+def disclosure_key_year(cls: DisclosureClass, rcept_date) -> Optional[int]:
+    """공시 → `disclosures.year` (= financials 의 year = DART bsns_year).
+
+    `[검증된 사실 2026-12-17]` DART bsns_year 는 보고서 기간말 월의 **달력 연도**다 —
+    비12월 결산사 표본 6건(FY 2026.03·2025.06·2025.09, H1 2026.03·2025.09·2025.12)에서
+    `fnlttSinglAcntAll(bsns_year=Y)` 가 돌려준 rcept_no 의 보고서명 기간 연도가 모두 Y.
+    그래서 기간이 파싱되면 period_year 를 그대로 쓴다. 파싱 실패 시에만 종전 역산
+    (FY: 1~6월 접수 → 전년, 그 밖: 접수 연도).
+    """
+    if cls.period_year is not None:
+        return cls.period_year
+    if rcept_date is None:
+        return None
+    if cls.report_type == 'FY' and rcept_date.month <= 6:
+        return rcept_date.year - 1
+    return rcept_date.year
 
 
 def _years_needing_disclosures(
@@ -647,7 +700,11 @@ def _years_needing_disclosures(
 
 
 def _upsert_disclosures(cur, ticker: str, items: list[dict]) -> None:
-    """공시 목록 → disclosures 테이블 upsert."""
+    """공시 목록 → disclosures + disclosure_periods upsert.
+
+    is_amendment 를 **직접 기록**한다 (설계서 v1 §3.1). 종전에는 v8 마이그레이션의 일회성
+    UPDATE 로만 채워져 그 뒤 적재분(H1 963/2,043, Q1·Q3 0)이 정정 표시 없이 들어왔다.
+    """
     for item in items:
         rcept_no  = (item.get('rcept_no')  or '').strip()
         report_nm = (item.get('report_nm') or '').strip()
@@ -659,36 +716,37 @@ def _upsert_disclosures(cur, ticker: str, items: list[dict]) -> None:
         except ValueError:
             rcept_date = None
 
-        report_type, period_year = _classify_disclosure(report_nm, rcept_date)
-        if not rcept_no or not report_type:
+        cls = _classify_disclosure(report_nm, rcept_date)
+        if not rcept_no or not cls.report_type:
             continue
 
-        if bsns_year:
-            year = int(bsns_year)
-        elif period_year is not None:
-            # 분기보고서: (YYYY.MM) 대상월 파싱 연도 우선 (지연·정정 접수 연도 오분류 방지)
-            year = period_year
-        elif rcept_date:
-            # list.json API는 bsns_year를 반환하지 않으므로 rcept_dt에서 역산
-            # FY: 3~6월 접수 → 전년도 결산, H1/Q1/Q3: 접수연도 = 사업연도
-            if report_type == 'FY' and rcept_date.month <= 6:
-                year = rcept_date.year - 1
-            else:
-                year = rcept_date.year
-        else:
-            year = None
+        # list.json 은 bsns_year 를 주지 않는다. 오면 그것이 1순위.
+        year = int(bsns_year) if bsns_year else disclosure_key_year(cls, rcept_date)
 
         cur.execute(
             """
-            INSERT INTO disclosures (rcept_no, ticker, rcept_dt, report_nm, report_type, year)
-            VALUES (%s, %s, %s, %s, %s, %s)
+            INSERT INTO disclosures (rcept_no, ticker, rcept_dt, report_nm, report_type, year, is_amendment)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (rcept_no) DO UPDATE SET
-                rcept_dt    = EXCLUDED.rcept_dt,
-                report_nm   = EXCLUDED.report_nm,
-                report_type = EXCLUDED.report_type,
-                year        = COALESCE(EXCLUDED.year, disclosures.year)
+                rcept_dt     = EXCLUDED.rcept_dt,
+                report_nm    = EXCLUDED.report_nm,
+                report_type  = EXCLUDED.report_type,
+                year         = COALESCE(EXCLUDED.year, disclosures.year),
+                is_amendment = EXCLUDED.is_amendment
             """,
-            (rcept_no, ticker, rcept_date, report_nm, report_type, year),
+            (rcept_no, ticker, rcept_date, report_nm, cls.report_type, year, cls.is_amendment),
+        )
+        cur.execute(
+            """
+            INSERT INTO disclosure_periods (rcept_no, period_year, period_month, parsed_from)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (rcept_no) DO UPDATE SET
+                period_year  = EXCLUDED.period_year,
+                period_month = EXCLUDED.period_month,
+                parsed_from  = EXCLUDED.parsed_from
+            """,
+            (rcept_no, cls.period_year, cls.period_month,
+             'report_nm' if cls.period_year is not None else 'rcept_dt'),
         )
 
 

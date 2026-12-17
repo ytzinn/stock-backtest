@@ -29,6 +29,7 @@ import json
 import logging
 
 from ingest.connection import db_conn
+from ingest.fin_rewrite import REWRITE_REASONS, check_rewrite
 from ingest.logging_config import configure_logging
 from ingest.validator import validate_period
 
@@ -232,8 +233,12 @@ def _load_amendment_from(cur, ticker: str, year: int, report_type: str):
     return row[0] if row else None
 
 
-def evaluate_ticker(ticker: str) -> None:
-    """단일 종목 전기간 DQ Gate 판정."""
+def evaluate_ticker(ticker: str, *, rewrite_reason: str) -> None:
+    """단일 종목 전기간 DQ Gate 판정. universe_gate_pit 기존 행을 다시 쓴다.
+
+    rewrite_reason: ingest.fin_rewrite.REWRITE_REASONS (기본값 없음, DB 접속 전 검사).
+    """
+    check_rewrite('evaluate_ticker', rewrite_reason)
     with db_conn() as conn:
         cur = conn.cursor()
         cur.execute(
@@ -261,7 +266,9 @@ def evaluate_ticker(ticker: str) -> None:
                 prev_year    = year
 
 
-def evaluate_all() -> None:
+def evaluate_all(*, rewrite_reason: str) -> None:
+    """전종목 DQ Gate 판정. rewrite_reason 은 evaluate_ticker 와 같다."""
+    check_rewrite('evaluate_all', rewrite_reason)
     with db_conn() as conn:
         cur = conn.cursor()
         cur.execute("SELECT ticker FROM stocks WHERE is_excluded = FALSE ORDER BY ticker")
@@ -269,7 +276,7 @@ def evaluate_all() -> None:
 
     log.info(f'DQ Gate 전종목 판정: {len(tickers)}개')
     for i, ticker in enumerate(tickers, 1):
-        evaluate_ticker(ticker)
+        evaluate_ticker(ticker, rewrite_reason=rewrite_reason)
         if i % 200 == 0:
             log.info(f'  진행: {i}/{len(tickers)}')
     log.info('DQ Gate 완료')
@@ -301,15 +308,20 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--ticker', help='단일 종목')
     parser.add_argument('--report', action='store_true')
+    parser.add_argument('--rewrite-reason', choices=sorted(REWRITE_REASONS),
+                        help='universe_gate_pit 기존 행 재작성 사유 (판정 실행 시 필수)')
     args = parser.parse_args()
 
-    if args.ticker:
-        evaluate_ticker(args.ticker)
-        log.info(f'{args.ticker} DQ Gate 완료')
-    elif args.report:
+    if args.report:
         print_report()
+        return
+    if not args.rewrite_reason:
+        parser.error('--rewrite-reason 필요 (게이트 판정은 universe_gate_pit 기존 행을 다시 쓴다)')
+    if args.ticker:
+        evaluate_ticker(args.ticker, rewrite_reason=args.rewrite_reason)
+        log.info(f'{args.ticker} DQ Gate 완료')
     else:
-        evaluate_all()
+        evaluate_all(rewrite_reason=args.rewrite_reason)
 
 
 if __name__ == '__main__':

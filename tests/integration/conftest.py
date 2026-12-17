@@ -20,7 +20,8 @@ DEFAULT_DSN = 'host=127.0.0.1 port=5434 dbname=postgres user=postgres password=a
 
 # ingest/schema.sql 부분집합 (백테스트가 읽는 테이블만) + v8_xbrl_original 컬럼 반영
 SCHEMA_DDL = """
-DROP TABLE IF EXISTS financials, financials_pit, disclosures, universe_gate_pit,
+DROP TABLE IF EXISTS financials, financials_pit, disclosure_periods, disclosures, universe_gate_pit,
+                     original_amount_log,
                      price_history, market_cap_history, stock_listing_events, stocks CASCADE;
 
 CREATE TABLE stocks (
@@ -63,6 +64,23 @@ CREATE TABLE disclosures (
     report_type  TEXT,
     year         INTEGER,
     is_amendment BOOLEAN DEFAULT FALSE   -- v8_xbrl_original
+);
+
+-- v14 (PIT-A/B, 2026-12-17)
+CREATE TABLE disclosure_periods (
+    rcept_no     TEXT PRIMARY KEY REFERENCES disclosures(rcept_no),
+    period_year  INTEGER,
+    period_month INTEGER,
+    parsed_from  TEXT NOT NULL
+);
+
+-- v15 (PIT-A/B 부록 B, 2026-12-17)
+CREATE TABLE original_amount_log (
+    id BIGSERIAL PRIMARY KEY, ticker TEXT NOT NULL, year INTEGER NOT NULL,
+    report_type TEXT NOT NULL, fs_div TEXT NOT NULL, account_nm TEXT NOT NULL,
+    rcept_no TEXT NOT NULL, xbrl_local TEXT, decimals INTEGER, xbrl_value NUMERIC,
+    before_value NUMERIC, after_value NUMERIC, reconciled BOOLEAN NOT NULL DEFAULT FALSE,
+    mode TEXT NOT NULL, reason TEXT NOT NULL, written_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 CREATE TABLE price_history (
@@ -112,7 +130,8 @@ CREATE TABLE financials (
 """
 
 DATA_TABLES = [
-    'financials', 'financials_pit', 'disclosures', 'universe_gate_pit',
+    'financials', 'financials_pit', 'disclosure_periods', 'disclosures', 'universe_gate_pit',
+    'original_amount_log',
     'price_history', 'market_cap_history', 'stock_listing_events', 'stocks',
 ]
 
