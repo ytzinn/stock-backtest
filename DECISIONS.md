@@ -50,3 +50,45 @@
 - 2026-12-17 | 확인 | dryrun 매니페스트(신호 2026-08-10) 시총을 KRX 스냅샷 값으로 바꿔도 선정 불변.
   다만 선정 13종목 중 2종목(203690 7/8 상폐, 008500 6/30 상폐)이 신호일 전 상폐 종목 — 2026-05~08
   상폐 피드 정지(CLAUDE.md 기록)와 같은 사고.
+
+## 2026-12-17 — 가격 원천 전환·설계서 확정 (사용자 지시 [A]·[B])
+
+- 2026-12-17 | 사용자 승인 | **규칙 조정**: "과거 행 재작성은 기존 REWRITE_REASONS 경로로만, 새 경로 추가 금지"를
+  두 경로에 한해 푼다. ① price `REWRITE_REASONS += 'krx_official'` (2026-09-14 이후 price_history 교체 전용,
+  실행 시점 검사 — `price_ingest.write_rows`). ② 재무 `REWRITE_REASONS = {'pit_reclassify'}` 신설
+  (설계서 v1 §4, 구현은 다음 세션).
+- 2026-12-17 | 사용자 승인 | **가격 원천 = KRX Open API 공식 OHLCV.** 신규 테이블 `krx_daily_ohlcv`(원본·재작성 금지),
+  `price_hold`(이상 계수 보류). price_history 2026-09-14~12-16 교체 2,576개 사·164,142행, 보류 71개 사,
+  9/14 이전 행 변경 0. 기록 `experiments/runs/2026.12.17._KRX_PRICE_SWITCH.md`.
+- 2026-12-17 | 결정(구현 판단) | 호가 단위 미만의 기준가 차이는 수정 이벤트가 아니다 (스팩 등 비호가 종가의 반올림).
+  가격 대상은 종전과 같이 `stocks.is_excluded = FALSE`.
+- 2026-12-17 | 변경 | 일별 가격 증분 = KRX 경로. pykrx 증분(`collect_incremental`, 네이버 대 저장값 대조 → 전체
+  재수집) 삭제 — 9/15~11/05 매일 1,600~1,900종목 전체 재작성의 원인. 수정 이벤트는 같은 원천(krx_daily_ohlcv)의
+  기준가 비율로만 판정해 해당 종목 과거 행에 계수를 곱한다(`adj_detected`). pykrx 는 `--full` 명시 실행에만 남김.
+  휴장 판정 = XKRX 달력(`exchange_calendars`, 서버 venv 설치). 거래일 0행은 실패(KrxDataNotReady).
+- 2026-12-17 | 변경 | **"KST 19:00~19:45 조회 금지" 규칙을 flock 으로 대체.** 수집 묶음 `ops/daily_ingest.sh` 가
+  `flock -x /tmp/backtest_ingest.lock` 하나로 가격·시총·상장폐지를 묶고(대기 상한 3시간, 초과 시 실패 알림),
+  연구 실행은 같은 파일에 `flock -s`(대기 상한 2시간). end = 직전 XKRX 거래일 명시.
+  상태 파일 `status/data_freshness.json`. 알림(portfolio 텔레그램 봇, 머리말 [backtest]) = 실패 / 2거래일 이상 지연 /
+  수정주가 조정 종목 수 1줄 / 신규 가격 보류. 성공만 있는 날은 조용히.
+- 2026-12-17 | 보류 | 크론 설치는 12/18 아침 KRX 게시 시각 시험(07:00·08:00·08:30) 결과로 시각 확정 뒤.
+  12/17자 자료는 18:58·21:00 KST 모두 0행 → 당일 저녁 수집 불가. `dashboard.health` 30분 점검은 계속 정지.
+- 2026-12-17 | 사용자 승인 | 재무 수정 설계서 **v1 확정·잠금** `docs/설계/DESIGN_PIT_AB_fix_v1.md`(`3c57da4`).
+  `[첨부추가]` 판정은 미결: 접수번호가 원본 공시 자체라 "직전 버전 대비" 대조가 불성립하고, 대체 대조 10건 중
+  6건이 저장값과 불일치(해석기 기준 차이 추정) → 조건대로 보고 후 결정.
+- 2026-12-17 | 확인 | 서버 `/tmp/inspect2.py`: 소유 milmelmul, 생성 2026-12-07 07:18 UTC(portfolio 작업 파일군과 같은 시각대),
+  내용은 portfolio `data/screen` JSON·DART 캐시를 읽고 출력만 함(쓰기 코드 없음). 첫 점검 때 작업 디렉터리가
+  `/opt/stock-backtest` 라 첫 파일 읽기에서 FileNotFoundError 로 중단 → 쓰기 없음. `/tmp` 에 `inspect1.py`·`probe*.py`·
+  `compare.py`·`liq.py`·`chk*.py` 도 같은 위험(이름 가로채기). 삭제는 사용자 확인 뒤.
+
+### portfolio 영향 메모 (portfolio 저장소는 수정하지 않음)
+
+- 키움 ka10081 9/14 이후 종가는 KRX 정규장 공식 종가가 아니다 (네이버와 같은 값, 당일 KRX 고가·저가 밖인 날 있음).
+- ka10081 직접 사용: `src/collect/kiwoom_api.py`·`src/collect/history.py`(벤치마크 일봉), `src/analyze/reconstruct.py`
+  (비수정 종가 upd_stkpc_tp=0 → stock_daily_prices), `src/screen/build.py`(`fetch_bars`, 수정종가 캐시),
+  `src/screen/metrics.py`·`src/screen/trend.py`(거래대금·추세 지표), `src/screen/readme.py`, `src/store/db.py`,
+  `src/thesis/factpack.py`·`src/thesis/prices.py`·`src/thesis/valuation_history.py`
+- 캐시 경로: `data/screen/cache/prices/{code}.json` (PC `C:\dev\portfolio\...`, 서버 `~/portfolio/...`, 2026-12-07~11 생성분)
+- backtest DB 가격을 읽는 곳(9/14 이후 값이 이번 교체로 바뀜): `src/screen/r6_study.py`·`r6_recheck.py`·`rebound_study.py`,
+  `src/thesis/factpack.py`·`prices.py`·`valuation_history.py`·`disclosure_check.py`, `src/ops/server_status.py`
+- R6 재현(cutoff 2026-11-05)은 9/14~11/05 가격이 들어간다 → 교체 전 값으로 만든 portfolio R6 결과와 차이가 날 수 있음.
