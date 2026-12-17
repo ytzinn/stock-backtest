@@ -82,6 +82,24 @@ def test_anomalies_are_held_not_applied(prev_vol, base, reason):
     assert 'A' not in plan['insert'] and plan['rescale'] == {}
 
 
+@pytest.mark.parametrize('prev_close,base,expect', [
+    (2007, 2010, 1),            # 스팩: 호가 단위(5원) 미만 차 → 반올림, 이벤트 아님
+    (2357, 2360, 1),
+    (10000, 10000, 1),
+    (2000, 1990, D('0.995')),   # 호가 단위(5원) 이상 → 이벤트
+    (1_000_000, 999_500, 1),    # 50만원 이상 단위 1,000원
+])
+def test_tick_rounding_is_not_an_event(prev_close, base, expect):
+    assert K.event_factor(prev_close, base) == expect
+
+
+def test_spac_rounding_does_not_hold_or_rescale():
+    prev = {'S': _row('S', D2, 2007)}
+    today = {'S': _row('S', D3, 2000, cmp_prev=-10)}        # 기준가 2010
+    plan = PI.plan_day(today, prev, have_history={'S'}, holds=set())
+    assert plan['hold'] == {} and plan['rescale'] == {} and plan['insert'] == ['S']
+
+
 def test_gap_and_new_listing_and_active_hold():
     today = {'G': _row('G', D3, 100), 'N': _row('N', D3, 100), 'H': _row('H', D3, 100)}
     prev = {'H': _row('H', D2, 100)}

@@ -236,7 +236,7 @@ def plan_day(today: dict[str, dict], prev: dict[str, dict], have_history: set[st
             else:
                 out['insert'].append(t)          # 신규 상장
             continue
-        f = K.factor(p['close'], r['base_price'])
+        f = K.event_factor(p['close'], r['base_price'])
         kind, reason = K.classify_event(f, prev_suspended=not p.get('volume'))
         if kind == 'anomaly':
             out['hold'][t] = (reason, f'factor={f:.6f} prev_close={p["close"]} base={r["base_price"]}')

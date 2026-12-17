@@ -149,6 +149,30 @@ def factor(prev_close, base_price) -> Decimal:
     return base_price / prev_close
 
 
+#: 호가 단위 (2023-01-25 개편, 유가·코스닥 공통): (가격 상한 미만, 단위)
+_TICKS = ((2_000, 1), (5_000, 5), (20_000, 10), (50_000, 50), (200_000, 100), (500_000, 500))
+
+
+def tick_size(price) -> Decimal:
+    p = Decimal(price)
+    for upper, tick in _TICKS:
+        if p < upper:
+            return Decimal(tick)
+    return Decimal(1_000)
+
+
+def event_factor(prev_close, base_price) -> Decimal:
+    """수정계수. 기준가와 전일 종가의 차가 호가 단위 미만이면 1 (이벤트 아님).
+
+    `[2026-12-17]` 전일 종가가 호가 단위에 맞지 않을 때(스팩 등, 예: 2,007원) KRX 는
+    기준가를 호가 단위로 맞춘다(2,010원) → 계수 1.0015 가 매번 생긴다. 이를 수정
+    이벤트로 보면 과거 이력에 반올림 오차를 곱하게 된다.
+    """
+    if abs(Decimal(base_price) - Decimal(prev_close)) < tick_size(prev_close):
+        return Decimal(1)
+    return factor(prev_close, base_price)
+
+
 @dataclass(frozen=True)
 class Event:
     date: date
@@ -182,7 +206,7 @@ def detect_events(series: list[dict], sessions: list[date]) -> list[Event]:
         if idx.get(cur['date'], -1) - idx.get(prev['date'], -99) != 1:
             events.append(Event(cur['date'], Decimal(1), 'anomaly', 'gap'))
             continue
-        f = factor(prev['close'], cur['base_price'])
+        f = event_factor(prev['close'], cur['base_price'])
         kind, reason = classify_event(f, prev_suspended=not prev.get('volume'))
         if kind != 'none':
             events.append(Event(cur['date'], f, kind, reason))
