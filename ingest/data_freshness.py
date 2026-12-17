@@ -1,0 +1,127 @@
+"""
+일별 수집 상태 → status/data_freshness.json (2026-12-17 사용자 승인).
+
+    python -m ingest.data_freshness before --state /tmp/x.json        # 수집 전 기준점 저장
+    python -m ingest.data_freshness after  --state /tmp/x.json --end 20261216 [--error "..."]
+
+after 는 JSON 을 쓰고, 알림이 필요한 줄을 stdout 에 출력한다 (없으면 빈 출력 → 알림 없음):
+  - 오류가 있었다
+  - price_history 가 직전 거래일보다 2거래일 이상 뒤처졌다
+  - 수정 이벤트로 과거 행을 조정한 종목이 있다 (종목 수 1줄)
+  - 새로 보류된 종목이 있다 (price_hold)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+from ingest.calendar_kr import previous_session, sessions
+from ingest.connection import db_conn
+from ingest.krx_ohlcv import today_kst
+
+OUT = Path(__file__).resolve().parents[1] / 'status' / 'data_freshness.json'
+
+#: (테이블, 날짜 열, 시각 열 또는 None)
+TABLES = (
+    ('price_history', 'date', 'updated_at'),
+    ('market_cap_history', 'date', 'updated_at'),
+    ('krx_daily_ohlcv', 'date', 'fetched_at'),
+    ('krx_daily_snapshot', 'date', None),
+    ('stock_listing_events', 'delisted_date', None),
+    ('financials_pit', 'available_from', None),
+    ('disclosures', 'rcept_dt', None),
+)
+
+
+def _state(cur) -> dict:
+    out = {}
+    for t, dcol, _ in TABLES:
+        cur.execute(f'SELECT MAX({dcol}), COUNT(*) FROM {t}')
+        mx, n = cur.fetchone()
+        out[t] = {'last_date': str(mx) if mx else None, 'rows': n}
+    cur.execute('SELECT COALESCE(MAX(id), 0) FROM stock_listing_events')
+    out['stock_listing_events']['max_id'] = cur.fetchone()[0]
+    cur.execute('SELECT COUNT(*) FROM price_hold WHERE resolved_at IS NULL')
+    out['_holds_active'] = cur.fetchone()[0]
+    return out
+
+
+def before(state_path: str) -> None:
+    with db_conn() as conn:
+        s = _state(conn.cursor())
+    s['_run_started_at'] = datetime.now(timezone.utc).isoformat()
+    Path(state_path).write_text(json.dumps(s), encoding='utf-8')
+
+
+def after(state_path: str, end: date, errors: list[str]) -> list[str]:
+    b = json.loads(Path(state_path).read_text(encoding='utf-8'))
+    t0 = b['_run_started_at']
+    with db_conn() as conn:
+        cur = conn.cursor()
+        a = _state(cur)
+        tables = {}
+        for t, dcol, tcol in TABLES:
+            prev_last = b[t]['last_date']
+            rec = {'last_date': a[t]['last_date'], 'rows': a[t]['rows'],
+                   'rows_added': a[t]['rows'] - b[t]['rows']}
+            if tcol and prev_last:
+                cur.execute(f'SELECT COUNT(*) FROM {t} WHERE {tcol} >= %s AND {dcol} <= %s', (t0, prev_last))
+                rec['past_rows_rewritten'] = cur.fetchone()[0]
+            tables[t] = rec
+        cur.execute('SELECT COUNT(DISTINCT ticker) FROM price_history WHERE updated_at >= %s AND date <= %s',
+                    (t0, b['price_history']['last_date']))
+        rescaled = cur.fetchone()[0]
+        cur.execute('SELECT ticker, since, reason FROM price_hold WHERE created_at >= %s ORDER BY ticker', (t0,))
+        new_holds = [(r[0], str(r[1]), r[2]) for r in cur.fetchall()]
+        cur.execute('SELECT COUNT(*) FROM stock_listing_events WHERE id > %s', (b['stock_listing_events']['max_id'],))
+        tables['stock_listing_events']['rows_added'] = cur.fetchone()[0]
+
+    last = date.fromisoformat(tables['price_history']['last_date'])
+    lag = len(sessions(last, end)) - 1 if end > last else 0
+    doc = {
+        'generated_at': datetime.now(timezone.utc).isoformat(),
+        'run_started_at': t0, 'target_end': str(end),
+        'price_lag_sessions': lag,
+        'price_tickers_rescaled': rescaled,
+        'price_holds_active': a['_holds_active'], 'price_holds_new': new_holds,
+        'tables': tables, 'errors': errors,
+        'note': 'financials_pit·disclosures 수집은 정지 중 (PIT-A/B 설계서 처리 전, 2026-12-17)',
+    }
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    tmp = OUT.with_suffix('.tmp')
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding='utf-8')
+    os.replace(tmp, OUT)
+
+    msgs = []
+    if errors:
+        msgs.append('수집 실패: ' + ' / '.join(errors)[:300])
+    if lag >= 2:
+        msgs.append(f'가격 갱신 지연: 마지막 {last}, 목표 {end} 대비 {lag}거래일')
+    if rescaled:
+        msgs.append(f'수정주가 조정 {rescaled}종목')
+    if new_holds:
+        msgs.append(f'가격 보류 신규 {len(new_holds)}종목: ' +
+                    ', '.join(f'{t}({r})' for t, _, r in new_holds[:8]))
+    return msgs
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument('phase', choices=['before', 'after'])
+    ap.add_argument('--state', required=True)
+    ap.add_argument('--end', default=None)
+    ap.add_argument('--error', action='append', default=[])
+    a = ap.parse_args()
+    if a.phase == 'before':
+        before(a.state)
+        return
+    end = (datetime.strptime(a.end, '%Y%m%d').date() if a.end else previous_session(today_kst()))
+    for m in after(a.state, end, [e for e in a.error if e]):
+        print(m)
+
+
+if __name__ == '__main__':
+    main()

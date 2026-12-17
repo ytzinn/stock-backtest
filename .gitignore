@@ -80,3 +80,6 @@ experiments/_baselines/
 
 # SPEC_15 S-1 패널 (대용량, experiments/README.md 정책 — 해시는 BASELINES.json 에 등재)
 experiments/panel/*.parquet
+
+# 수집 상태 (ingest.data_freshness 생성물)
+status/
