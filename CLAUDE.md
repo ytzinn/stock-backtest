@@ -66,8 +66,8 @@ RIM(잔여이익모델) 기반 한국 주식 멀티팩터 백테스트 머신.
   **의도적 push 1회는 자동 push 재개가 아니다.** 자동 수행 복귀는 별도 사용자 판단이고,
   그때까지 3단계를 임의로 실행하지 마라.
 - **`/opt` 는 그 승격을 아직 받지 않았다** (`ab41f7b` 고정). crontab 에 `git pull` 이
-  없어 운영 반영은 자동이 아니며, 3단계는 사람이 실행한다. 반영은 크론 시간대
-  (UTC 10:00~10:45 = KST 19:00~19:45)를 피하라.
+  없어 운영 반영은 자동이 아니며, 3단계는 사람이 실행한다. 반영은 수집 묶음이
+  `/tmp/backtest_ingest.lock` 을 잡고 있는 동안을 피하라 (`flock -n -s` 로 확인).
 
 ### 데이터 정합성
 - 백테스트 엔진의 모든 데이터 조회는 `available_from <= rebalance_date` 조건 필수 (룩어헤드 방지).
@@ -102,13 +102,26 @@ Phase 0A 게이팅 통과 전 Phase 1 코드 작성 금지.
 > (수정주가 리베이스 + FDR 현재 주식수 소급) RIM 백테스트가 날마다 다른 결과를 냈다.
 > 규명 경위는 `experiments/runs/2026.07.16._PBR_MOMENTUM_ABLATION.md` ⚠️ 정정 섹션 참조.
 
-- ingest는 **증분이 기본**. 과거 행 재작성은 ① `--full` 명시 실행 ② price_ingest의
-  수정주가 조정 감지(겹침 구간 대조, 해당 종목만) ③ `--rebuild-from-snapshot` 세 경로뿐.
+- ingest는 **증분이 기본**. 과거 행 재작성은 코드의 `REWRITE_REASONS` 경로(실행 시점 검사)로만 한다.
+  price: `full`(`--full` 명시) · `adj_detected`(KRX 기준가 비율로 감지한 수정 이벤트, 해당 종목 과거 행 × 계수) ·
+  `new_ticker` · `krx_official`(2026-09-14 이후 행 KRX 공식 값 교체 전용). 시총: `full` · `new_ticker` ·
+  `rebuild_pit`(`--rebuild-from-snapshot`). 재무: `pit_reclassify`(2026-12-17 승인, 설계서
+  `docs/설계/DESIGN_PIT_AB_fix_v1.md` §4). **새 경로 추가는 사용자 승인 필요.**
+- `[2026-12-17]` 수정 이벤트 판정은 **같은 원천끼리만** 비교한다. 종전 pykrx 증분은 네이버 종가를 저장값과
+  대조해 어긋나면 전체 재수집했고, 9/14 이후 네이버 종가가 바뀌자 매일 1,600~1,900종목이 전체 재작성됐다.
+  이상 계수(병합·감자, 정지 뒤 재평가 등)는 자동 처리하지 않고 `price_hold` 로 보류한다 — 보류 종목의 가격 결측은
+  상장폐지·거래정지가 아니다 (`status/data_freshness.json` 의 `price_holds`).
 - `market_cap_history` 신규 행은 `krx_daily_snapshot`(KRX API 날짜별 LIST_SHRS·MKTCAP,
   PIT 정확) 유도가 1순위, FDR 현재 주식수 폴백은 `source='fdr_shares'`로 기록.
-- **크론 시간대(UTC 10:00~10:45 = KST 19:00~19:45)에 백테스트 실행 금지.**
-- 문서·설계 결정에 인용하는 **공식 백테스트 수치는 크론 동결 스냅샷 실행에서만** 뽑는다
-  (crontab 주석 → 전체 재실행 → 원복). 서로 다른 날짜의 실행 결과를 비교하지 않는다.
+- **`[2026-12-17]` 수집과 백테스트·연구는 flock 으로 배타 실행한다** (종전 "KST 19:00~19:45 실행 금지"를 대체).
+  수집 묶음 `ops/daily_ingest.sh` 는 `flock -x /tmp/backtest_ingest.lock` (대기 상한 3시간),
+  백테스트·연구 실행은 실행 내내 `flock -s /tmp/backtest_ingest.lock` (대기 상한 2시간)을 잡는다.
+  예: `flock -s -w 7200 /tmp/backtest_ingest.lock venv/bin/python -m backtest.run_ablation ...`
+  프로세스가 죽으면 잠금은 자동 해제된다. 잠금 없이 돌린 실행 결과는 공식 수치로 쓰지 않는다.
+- 문서·설계 결정에 인용하는 **공식 백테스트 수치는 실행 내내 `flock -s /tmp/backtest_ingest.lock` 을 잡은
+  실행에서만** 뽑는다 (`[2026-12-17]` 종전 "crontab 주석 → 전체 재실행 → 원복"을 대체). 그 run 기록에
+  `status/data_freshness.json` 사본과 실행 시점 테이블별 `MAX(updated_at)`(price_history·market_cap_history·
+  krx_daily_ohlcv 의 `fetched_at`)을 함께 저장한다. 서로 다른 날짜의 실행 결과를 비교하지 않는다.
 - `market_cap_ingest --rebuild-from-snapshot`(과거 전체 PIT 주식수 교체)은 RIM 입력이
   바뀌어 **백테스트 기준선이 변한다** — 사용자 승인 + 공식 수치 재발행과 함께만 실행.
 
@@ -240,9 +253,21 @@ VB_CAP = 5.0              # V/B 상한 새니티 캡. FV = equity × clamp(V/B, 
 
 ## 현재 데이터 소스 및 API 한계
 
-**현재 사용 중인 pykrx 함수 (작동 확인, 2026-06):**
-- `get_market_ohlcv_by_date(start, end, ticker, adjusted=True)` → 일별 OHLCV (`price_ingest`)
-- `get_market_ohlcv(start, end, ticker)` → 시가총액 계산용 (`market_cap_ingest`)
+**가격 원천 (`[2026-12-17]` 전환): KRX Open API 일별 OHLCV — 공식 정규장 종가**
+- 일별 증분: `ingest.price_ingest` → `ingest.krx_ohlcv.fetch_day` (`stk_bydd_trd`·`ksq_bydd_trd`) →
+  원본 `krx_daily_ohlcv`(비수정, 재작성 금지) + `krx_daily_snapshot` → 수정주가를 `price_history` 에 적재
+- 수정계수 = 기준가(`TDD_CLSPRC − CMPPREVDD_PRC`) ÷ 전일 종가. 호가 단위 미만 차이는 이벤트 아님.
+  2026-01~11 검증에서 누적 계수 × KRX 종가가 기존 수정주가와 2,406종목 중 2,404종목 0.5% 이내 일치
+- 휴장 = XKRX 달력(`exchange_calendars`, `ingest.calendar_kr`). 거래일인데 0행이면 미게시로 보고 실패시킨다.
+  당일 자료는 KST 21:00 에도 미게시(2026-12-17 실측) → 수집은 다음 날 아침, end = 직전 거래일 명시
+- 대상 = `stocks.is_excluded = FALSE` (종전과 같은 범위)
+
+**pykrx (`[2026-12-17]` 증분에서 퇴역)**
+- `get_market_ohlcv_by_date(adjusted=True)` 는 네이버 차트에서 받는다. **2026-09-14 부터 종가가 KRX 공식 종가와
+  다르다** (정규장 밖 거래가로 추정, KRX 당일 고가·저가 밖인 날 있음). 키움 ka10081 도 같은 값.
+  2026-09-11 이전 이력은 KRX 공식 종가와 일치한다(재작성분 포함 100%).
+- `price_ingest --full` 에만 남아 있다 — 실행하면 9/14 이후 구간이 다시 오염된다.
+- `get_market_ohlcv(start, end, ticker)` → 시가총액 계산용 (`market_cap_ingest --full` 구경로)
 
 **pykrx 불작동 함수 (사용 금지, KRX 2024 리뉴얼 이후):**
 
@@ -303,7 +328,14 @@ id, ticker, corp_code, year, report_type, fs_div, account_nm, amount, frmtrm_amo
   둘 다 안 붙으면 개발 PC의 Tailscale 클라이언트가 꺼져 있거나 로그아웃된 상태일 수 있음 — `tailscale status`로 확인.
 - **psql 금지**: 서버 호스트 PATH에 psql 없음(Docker 내부 전용). DB 조회는 psycopg2 스크립트로.
 - **멀티라인 Python**: PowerShell→SSH 직접 전달 시 따옴표 3중 충돌로 항상 실패.
-  패턴: `$script=@'...'@ | Out-File "$env:TEMP\t.py"` → `scp -i ... t.py :/tmp/t.py` → `ssh ... "venv/bin/python /tmp/t.py"`
+  패턴: `$script=@'...'@ | Out-File "$env:TEMP\t.py"` → `scp -i ... t.py :.ingest_work/t.py` →
+  `ssh ... "venv/bin/python -I ~/.ingest_work/t.py"`
+- **`[2026-12-17]` 서버 임시 스크립트는 `python -I` 로, 작업 디렉터리는 `/tmp` 대신 `~/.ingest_work`.**
+  스크립트가 있는 폴더가 `sys.path` 맨 앞에 들어가 같은 폴더의 `.py` 가 라이브러리를 가로챈다 —
+  `/tmp/inspect2.py` 가 `inspect2` import 를, `~/.ingest_work/six.py` 가 `six` 를 가로챈 일이 실제로 있었다.
+  `-I` 는 그 폴더와 환경변수 경로를 빼므로 저장소 모듈이 필요하면 스크립트 안에서
+  `sys.path.insert(0, '/opt/stock-backtest')` 를 명시한다. 파일 이름을 라이브러리 이름(six·inspect·json 등)으로 짓지 마라.
+  셸 스크립트도 `/tmp` 에 두지 않는다 (`~/.ingest_work/*.sh`).
 - **백그라운드 모듈**: `nohup python -m X` 단독 실행 시 ModuleNotFoundError.
   패턴: `ssh -i "..." user@host "cd /opt/stock-backtest && nohup venv/bin/python -m ingest.X >> /opt/stock-backtest/logs/X.log 2>&1 &"` (double quotes, 절대경로 필수)
 - **현황 확인 순서**: ① `GET http://172.30.1.96:8501/health` (JSON) → ② SSH `dashboard/status/health.json` → ③ psycopg2 직접 쿼리. 신규 스크립트 작성은 마지막 수단.

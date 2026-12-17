@@ -1,5 +1,5 @@
 #!/bin/bash
-# 일별 수집 묶음 (2026-12-17 사용자 승인): 가격(KRX 공식) → 시총 → 상장폐지 → data_freshness.
+# 일별 수집 묶음 (2026-12-17 사용자 승인): 종목 마스터(추가만) → 가격(KRX 공식) → 시총 → 상장폐지 → data_freshness.
 # 재무·공시 수집은 PIT-A/B 설계서 처리 전까지 정지 — 여기에 넣지 않는다.
 #
 # 잠금: flock -x /tmp/backtest_ingest.lock (묶음 전체 하나). 연구 실행은 flock -s 로 같은 파일을 잡는다.
@@ -42,6 +42,7 @@ echo "$(date -Is) end=$END"
 
 ERRS=()
 $PY -m ingest.data_freshness before --state "$STATE" || ERRS+=("freshness-before")
+$PY -m ingest.stock_master_ingest --end "$END"     || ERRS+=("stock_master_ingest")
 $PY -m ingest.price_ingest --end "$END"            || ERRS+=("price_ingest")
 $PY -m ingest.market_cap_ingest                    || ERRS+=("market_cap_ingest")
 $PY -m ingest.delisting_ingest --universe-only     || ERRS+=("delisting_ingest")

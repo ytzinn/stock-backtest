@@ -63,7 +63,7 @@ def parse_item(it: dict, market: str) -> dict | None:
     zero_none = lambda x: None if x is None or x == 0 else x  # noqa: E731
     vol = _num(it.get('ACC_TRDVOL'))
     return {
-        'ticker': ticker, 'market': market,
+        'ticker': ticker, 'market': market, 'name': str(it.get('ISU_NM', '')).strip(),
         'open': zero_none(_num(it.get('TDD_OPNPRC'))),
         'high': zero_none(_num(it.get('TDD_HGPRC'))),
         'low': zero_none(_num(it.get('TDD_LWPRC'))),

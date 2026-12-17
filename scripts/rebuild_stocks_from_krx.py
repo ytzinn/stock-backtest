@@ -15,18 +15,9 @@ import logging
 from ingest.connection import db_conn
 from ingest.logging_config import configure_logging
 
-EXCLUDE_NAME_PATTERNS = [
-    '스팩', '기업인수목적', '리츠',
-    '선박펀드', '인프라펀드', '해운펀드',
-    'ETF', 'ETN', 'KODEX', 'TIGER', 'KBSTAR', 'ARIRANG', 'HANARO',
-]
-
-
-def _is_excluded(corp_name: str) -> tuple[bool, str]:
-    for p in EXCLUDE_NAME_PATTERNS:
-        if p in corp_name:
-            return True, f'사전제외: {p!r} 포함'
-    return False, ''
+# 이름 제외 규칙은 일별 증분(ingest.stock_master_ingest)과 한 곳에서 정의한다 (재선언 금지).
+from ingest.stock_master_ingest import EXCLUDE_NAME_PATTERNS  # noqa: E402,F401
+from ingest.stock_master_ingest import is_excluded_name as _is_excluded  # noqa: E402
 
 configure_logging('rebuild_stocks.log')
 log = logging.getLogger(__name__)

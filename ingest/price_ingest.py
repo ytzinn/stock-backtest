@@ -304,6 +304,15 @@ def apply_day(cur, d: date, prev_d: date) -> dict:
             'held_new': sorted(plan['hold']), 'held_skipped': len(plan['skipped_hold'])}
 
 
+def days_to_collect(last: date, end: date) -> list[date]:
+    """수집할 거래일 = 원본 마지막 날 다음 ~ end 의 XKRX 거래일 **전부**.
+
+    전날 수집이 실패했거나(잠금 대기 초과 등) 며칠을 걸렀으면, 다음 실행이 빠진 날을 모두 채운다.
+    날짜별로 커밋하므로 중간 실패 뒤에도 실패한 날부터 이어 간다.
+    """
+    return sessions(last + timedelta(days=1), end)
+
+
 def ingest_incremental_krx(end: date) -> list[dict]:
     """KRX 공식 경로 증분: krx_daily_ohlcv 마지막 날 이후 ~ end 의 XKRX 거래일.
 
@@ -316,7 +325,7 @@ def ingest_incremental_krx(end: date) -> list[dict]:
         last = cur.fetchone()[0]
     if last is None:
         raise RuntimeError('krx_daily_ohlcv 가 비어 있다 — scripts/krx_price_switch.py 를 먼저 실행')
-    days = sessions(last + timedelta(days=1), end)
+    days = days_to_collect(last, end)
     log.info(f'가격 증분 (KRX 공식): {len(days)}개 거래일 ({last} 다음 ~ {end})')
     with db_conn() as conn:
         _, diff = K.store_day(conn.cursor(), last, K.fetch_day(last))

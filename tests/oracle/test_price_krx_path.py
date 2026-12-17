@@ -159,3 +159,16 @@ def test_new_writers_require_explicit_reason(fn):
 def test_unknown_reason_rejected_before_any_write():
     with pytest.raises(ValueError, match='DRIFT-INGEST-001'):
         PI.rescale_history(_NoCur(), 'A', D3, 0.5, rewrite_reason='because')
+
+
+def test_missed_days_are_backfilled_on_next_run():
+    """수집이 실패한 날(잠금 대기 초과 등)은 다음 실행이 빠짐없이 따라잡는다 — 휴장일은 건너뛴다."""
+    pytest.importorskip('exchange_calendars')
+    # 12/16 까지 받은 뒤 12/17·12/18 이틀 실패 → 12/22 실행은 12/17·18·21 을 모두 받는다
+    assert PI.days_to_collect(date(2026, 12, 16), date(2026, 12, 21)) == [
+        date(2026, 12, 17), date(2026, 12, 18), date(2026, 12, 21)]
+    # 성탄절(12/25)·연말 휴장(12/31) 건너뜀
+    got = PI.days_to_collect(date(2026, 12, 23), date(2027, 1, 4))
+    assert date(2026, 12, 25) not in got and date(2026, 12, 31) not in got
+    assert got[0] == date(2026, 12, 24) and got[-1] == date(2027, 1, 4)
+    assert PI.days_to_collect(date(2026, 12, 16), date(2026, 12, 16)) == []
