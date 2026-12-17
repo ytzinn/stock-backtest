@@ -6,6 +6,7 @@ requests==2.31.0
 tenacity==8.2.3
 optuna>=3.6.1
 pandas>=2.2.2
+exchange_calendars>=4.5  # XKRX 거래일 (ingest.calendar_kr, 2026-12-17)
 numpy>=1.26.4
 scipy>=1.13.0
 streamlit>=1.35.0

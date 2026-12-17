@@ -41,6 +41,10 @@ class Requirement(NamedTuple):
 PRICE_INGEST = (
     Requirement('price_history', 'updated_at', 'v11_price_history_updated_at',
                 '재작성 시각 기록 - ON CONFLICT DO UPDATE 가 이 컬럼에 쓴다'),
+    Requirement('krx_daily_ohlcv', 'base_price', 'v13_krx_daily_ohlcv',
+                'KRX 공식 증분 경로 - 수정계수 = base_price / 전일 close'),
+    Requirement('price_hold', 'resolved_at', 'v13_krx_daily_ohlcv',
+                '이상 계수 보류 종목은 새 행을 쓰지 않는다 - resolved_at IS NULL 이 활성 보류'),
 )
 MARKET_CAP_INGEST = (
     Requirement('market_cap_history', 'updated_at', 'v12_market_cap_updated_at',

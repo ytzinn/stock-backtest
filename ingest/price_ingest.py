@@ -2,28 +2,32 @@
 일별 OHLCV + 수정주가 + 거래대금 수집.
 
 실행:
-    python -m ingest.price_ingest                   # 증분 수집 (기본)
-    python -m ingest.price_ingest --skip-if-done    # 오늘 데이터 있으면 건너뜀
-    python -m ingest.price_ingest --full            # 전종목 전체 이력 재수집 (구동작)
-    python -m ingest.price_ingest --from 20140101   # --full과 함께 시작일 지정
+    python -m ingest.price_ingest                   # 증분 수집 (기본, KRX 공식 경로)
+    python -m ingest.price_ingest --end 20261216    # end 명시 (기본 = 직전 XKRX 거래일, KST)
+    python -m ingest.price_ingest --full            # pykrx 전종목 전체 이력 재수집 (구동작)
 
-데이터 소스: pykrx get_market_ohlcv_by_date(adjusted=True).
-OHLCV 전체(open/high/low/close)가 동일 수정 계수로 조정되므로 스케일 일치 보장.
-배당 미반영; 액면분할·무상증자 수정 적용.
+데이터 소스 (2026-12-17 사용자 승인 — 가격 원천 전환):
+  증분 = KRX Open API 일별 OHLCV(공식, 비수정 → ingest.krx_ohlcv 가 수정계수 적용).
+  2026-09-14 부터 pykrx(adjusted=True → 네이버 차트) 종가가 KRX 정규장 공식 종가와
+  다르다. 그 이전 이력은 pykrx 값이 KRX 공식 종가와 일치한다(2026-01~09 실측).
+  `--full` 만 pykrx 를 쓴다 — 명시 실행 전용.
 
-증분 수집 원칙 (2026-07-17, 드리프트 사고 후속 — DRIFT-INGEST-001):
-  매일 전체 이력을 재작성하면 수정주가 리베이스로 과거 데이터가 조용히 변해
-  백테스트가 날마다 다른 결과를 낸다 (2026-07-15 재실행 오염 사고).
-  기본 동작은 종목별 마지막 수집일 이후만 추가하되, 겹침 구간(OVERLAP_DAYS)의
-  종가를 저장값과 대조해 수정주가 조정(분할·무상증자)이 감지된 종목만
-  전체 이력을 재수집한다. 과거 행 재작성은 이 경로로만 일어난다.
+증분 수집 원칙 (DRIFT-INGEST-001):
+  과거 행 재작성은 REWRITE_REASONS 경로로만 일어난다.
+  `[수정 2026-12-17]` 종전 증분은 겹침 구간(14일)의 **네이버 종가를 저장값과 대조**해
+  어긋나면 전체 이력을 재수집했다. 9/14 이후 네이버 종가가 바뀌자 매일 1,600~1,900종목이
+  전체 재작성됐다 — 서로 다른 원천을 대조한 것이 원인이다. 이제 수정 이벤트는
+  **같은 원천(krx_daily_ohlcv)의 기준가 비율**로만 판정하고, 해당 종목 과거 행에
+  계수를 곱한다(전체 재수집 없음). 이상 계수는 price_hold 로 보류한다.
 """
 import argparse
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from pykrx import stock as krx
 
+from ingest import krx_ohlcv as K
+from ingest.calendar_kr import previous_session, sessions
 from ingest.connection import db_conn
 from ingest.logging_config import configure_logging
 from ingest.schema_guard import PRICE_INGEST, require_schema
@@ -32,22 +36,12 @@ configure_logging('price.log')
 log = logging.getLogger(__name__)
 
 DEFAULT_START = '20140101'
-OVERLAP_DAYS  = 14      # 증분 수집 시 수정주가 조정 감지용 겹침 구간 (캘린더 일수)
-ADJ_REL_TOL   = 1e-6    # 종가 상대 오차 허용치 — 초과 시 수정주가 조정으로 판정
+#: KRX 공식 경로가 price_history 의 원천이 되는 첫 날. 이 날짜 이후 행만 'krx_official' 로 교체 가능.
+KRX_OFFICIAL_FROM = date(2026, 9, 14)
 
 
 def _today() -> str:
     return date.today().strftime('%Y%m%d')
-
-
-def _today_already_collected(conn) -> bool:
-    today = date.today()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT 1 FROM price_history WHERE date = %s LIMIT 1",
-        (today,),
-    )
-    return cur.fetchone() is not None
 
 
 def _fetch_df(ticker: str, start: str, end: str):
@@ -115,11 +109,21 @@ def _upsert_rows(rows: list[tuple]) -> int:
     return len(rows)
 
 
-# 과거 행 재작성이 허용된 경로 (DRIFT-INGEST-001). 이 셋 밖에서 부르면 거부한다.
+# 과거 행 재작성이 허용된 경로 (DRIFT-INGEST-001). 이 밖에서 부르면 거부한다.
 #   full         — `--full` 명시 실행
-#   adj_detected — 겹침 구간 종가 불일치로 수정주가 조정 감지 (해당 종목만)
+#   adj_detected — 수정 이벤트 감지 (해당 종목만). 2026-12-17 부터 KRX 기준가 비율로 판정
 #   new_ticker   — price_history 에 행이 없는 종목 (재작성이 아니라 최초 수집)
-REWRITE_REASONS = frozenset({'full', 'adj_detected', 'new_ticker'})
+#   krx_official — 2026-09-14 이후 행을 KRX 공식 값으로 교체 (2026-12-17 사용자 승인,
+#                  scripts/krx_price_switch.py 전용. KRX_OFFICIAL_FROM 이전 행은 거부)
+REWRITE_REASONS = frozenset({'full', 'adj_detected', 'new_ticker', 'krx_official'})
+
+
+def _check_rewrite(who: str, reason: str) -> None:
+    if reason not in REWRITE_REASONS:
+        raise ValueError(
+            f'{who}: 과거 행 재작성은 {sorted(REWRITE_REASONS)} 경로에서만 허용된다 '
+            f'(받은 값: {reason!r}) — DRIFT-INGEST-001'
+        )
 
 
 def collect_price_and_turnover(ticker: str, start: str = DEFAULT_START,
@@ -142,125 +146,212 @@ def collect_price_and_turnover(ticker: str, start: str = DEFAULT_START,
     adj_close = close (동일 값; 스키마 일관성 유지).
     반환: 저장된 행 수.
     """
-    if rewrite_reason not in REWRITE_REASONS:
-        raise ValueError(
-            f'{ticker}: 과거 행 재작성은 {sorted(REWRITE_REASONS)} 경로에서만 허용된다 '
-            f'(받은 값: {rewrite_reason!r}) — DRIFT-INGEST-001'
-        )
+    _check_rewrite(ticker, rewrite_reason)
     df = _fetch_df(ticker, start, end or _today())
     if df is None:
         return 0
     return _upsert_rows(_rows_from_df(ticker, df))
 
 
-def _stored_closes(ticker: str, since: date) -> dict[date, float]:
-    """since 이후 저장된 (date → close). close IS NULL 행은 제외."""
-    with db_conn() as conn:
-        cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT date, close FROM price_history
-            WHERE ticker = %s AND date >= %s AND close IS NOT NULL
-            """,
-            (ticker, since),
-        )
-        return {r[0]: float(r[1]) for r in cur.fetchall()}
+_PH_COLS = ('ticker', 'date', 'open', 'high', 'low', 'close', 'adj_close',
+            'volume', 'turnover', 'is_suspended')
 
 
-def collect_incremental(ticker: str, last_date: date) -> tuple[int, bool]:
+def _insert_new_rows(cur, rows: list[dict]) -> int:
+    """새 날짜 행만 넣는다 (재작성 아님). 이미 있는 (ticker, date) 는 건드리지 않는다."""
+    if not rows:
+        return 0
+    cur.executemany(
+        f"INSERT INTO price_history ({', '.join(_PH_COLS)}) "
+        f"VALUES ({', '.join(['%s'] * len(_PH_COLS))}) ON CONFLICT (ticker, date) DO NOTHING",
+        [tuple(r[c] for c in _PH_COLS) for r in rows],
+    )
+    return len(rows)
+
+
+def write_rows(cur, rows: list[dict], *, rewrite_reason: str) -> int:
+    """price_history upsert (**재작성**). rewrite_reason 기본값 없음.
+
+    'krx_official' 은 KRX_OFFICIAL_FROM 이후 날짜에만 허용한다 — 실행 시점 검사.
     """
-    last_date 이후만 추가 수집. 겹침 구간 종가가 저장값과 어긋나면 수정주가
-    조정으로 보고 해당 종목 전체 이력을 재수집한다.
+    _check_rewrite('write_rows', rewrite_reason)
+    if rewrite_reason == 'krx_official':
+        early = [r for r in rows if r['date'] < KRX_OFFICIAL_FROM]
+        if early:
+            raise ValueError(
+                f"krx_official 은 {KRX_OFFICIAL_FROM} 이후 행 교체 전용이다 — "
+                f"{early[0]['ticker']} {early[0]['date']} 거부")
+    if not rows:
+        return 0
+    sets = ', '.join(f'{c} = EXCLUDED.{c}' for c in _PH_COLS[2:])
+    cur.executemany(
+        f"INSERT INTO price_history ({', '.join(_PH_COLS)}) "
+        f"VALUES ({', '.join(['%s'] * len(_PH_COLS))}) "
+        f"ON CONFLICT (ticker, date) DO UPDATE SET {sets}, updated_at = now()",
+        [tuple(r[c] for c in _PH_COLS) for r in rows],
+    )
+    return len(rows)
 
-    반환: (저장 행 수, 전체 재수집 여부)
+
+def rescale_history(cur, ticker: str, before: date, f, *, rewrite_reason: str) -> int:
+    """수정 이벤트(계수 f) — ticker 의 before 이전 행 가격 × f, 거래량 ÷ f (거래대금 불변).
+
+    전체 재수집 대신 같은 원천(KRX 기준가 비율)의 계수를 곱한다. **과거 행을 재작성한다.**
     """
-    overlap_start = last_date - timedelta(days=OVERLAP_DAYS)
-    df = _fetch_df(ticker, overlap_start.strftime('%Y%m%d'), _today())
-    if df is None:
-        return 0, False
+    _check_rewrite(ticker, rewrite_reason)
+    f = float(f)
+    cur.execute(
+        """
+        UPDATE price_history SET
+            open = open * %s, high = high * %s, low = low * %s,
+            close = close * %s, adj_close = adj_close * %s,
+            volume = CASE WHEN volume IS NULL THEN NULL ELSE ROUND(volume / %s) END,
+            updated_at = now()
+        WHERE ticker = %s AND date < %s
+        """,
+        (f, f, f, f, f, f, ticker, before),
+    )
+    return cur.rowcount
 
-    rows   = _rows_from_df(ticker, df)
-    stored = _stored_closes(ticker, overlap_start)
 
-    for r in rows:
-        d, close = r[1], r[5]
-        if d > last_date or close is None:
+def plan_day(today: dict[str, dict], prev: dict[str, dict], have_history: set[str],
+             holds: set[str]) -> dict:
+    """하루치 결정 (순수 함수). **입력은 같은 원천(krx_daily_ohlcv)뿐이다** —
+    price_history 에 저장된 값은 받지 않는다. 다른 원천끼리 대조해 재작성을 일으키던
+    종전 결함(9/15~11/05 매일 1,600~1,900종목 전체 재작성)의 구조적 차단.
+
+    반환: {'insert': [ticker], 'rescale': {ticker: f}, 'hold': {ticker: (reason, detail)},
+          'skipped_hold': [ticker]}
+    """
+    out = {'insert': [], 'rescale': {}, 'hold': {}, 'skipped_hold': []}
+    for t in sorted(today):
+        r = today[t]
+        if t in holds:
+            out['skipped_hold'].append(t)
             continue
-        old = stored.get(d)
-        if old is None:
+        p = prev.get(t)
+        if p is None:
+            if t in have_history:
+                out['hold'][t] = ('gap', '직전 거래일 KRX 행 없음')
+            else:
+                out['insert'].append(t)          # 신규 상장
             continue
-        if abs(close - old) > ADJ_REL_TOL * max(abs(old), 1.0):
-            log.info(
-                f'{ticker} 수정주가 조정 감지 ({d}: 저장 {old} → 조회 {close}) '
-                f'— 전체 이력 재수집'
-            )
-            return collect_price_and_turnover(
-                ticker, start=DEFAULT_START, rewrite_reason='adj_detected'), True
+        f = K.factor(p['close'], r['base_price'])
+        kind, reason = K.classify_event(f, prev_suspended=not p.get('volume'))
+        if kind == 'anomaly':
+            out['hold'][t] = (reason, f'factor={f:.6f} prev_close={p["close"]} base={r["base_price"]}')
+            continue
+        if kind == 'normal' and t in have_history:
+            out['rescale'][t] = f
+        out['insert'].append(t)
+    return out
 
-    new_rows = [r for r in rows if r[1] > last_date]
-    return _upsert_rows(new_rows), False
+
+def active_holds(cur) -> set[str]:
+    """활성 보류 종목 (price_hold.resolved_at IS NULL). 이 종목들은 새 행을 쓰지 않는다."""
+    cur.execute("SELECT DISTINCT ticker FROM price_hold WHERE resolved_at IS NULL")
+    return {r[0] for r in cur.fetchall()}
 
 
-def _last_dates() -> dict[str, date]:
-    """종목별 price_history 마지막 수집일."""
+def _krx_day(cur, d: date) -> dict[str, dict]:
+    cur.execute(f"SELECT date, {', '.join(K._COLS)} FROM krx_daily_ohlcv WHERE date = %s", (d,))
+    names = ('date',) + K._COLS
+    return {row[1]: dict(zip(names, row)) for row in cur.fetchall()}
+
+
+def apply_day(cur, d: date, prev_d: date) -> dict:
+    """krx_daily_ohlcv 의 d 를 price_history 에 반영. 이미 반영된 날이면 아무것도 하지 않는다(멱등)."""
+    cur.execute("SELECT 1 FROM price_history WHERE date = %s LIMIT 1", (d,))
+    if cur.fetchone():
+        log.info(f'{d}: price_history 에 이미 있음 — 건너뜀')
+        return {'date': str(d), 'skipped': True}
+    today, prev = _krx_day(cur, d), _krx_day(cur, prev_d)
+    cur.execute("SELECT DISTINCT ticker FROM price_history WHERE ticker = ANY(%s)", (list(today),))
+    have = {r[0] for r in cur.fetchall()}
+    plan = plan_day(today, prev, have, active_holds(cur))
+    for t, f in plan['rescale'].items():
+        n = rescale_history(cur, t, d, f, rewrite_reason='adj_detected')
+        log.info(f'{t} 수정 이벤트 {d} (계수 {float(f):.6f}) — 과거 {n}행 조정')
+    for t, (reason, detail) in plan['hold'].items():
+        K.add_hold(cur, t, d, reason, detail)
+        log.warning(f'{t} {d} 보류 ({reason}): {detail}')
+    rows = [K.adjust_series([today[t]], [])[0] for t in plan['insert']]
+    n = _insert_new_rows(cur, rows)
+    return {'date': str(d), 'inserted': n, 'rescaled': sorted(plan['rescale']),
+            'held_new': sorted(plan['hold']), 'held_skipped': len(plan['skipped_hold'])}
+
+
+def ingest_incremental_krx(end: date) -> list[dict]:
+    """KRX 공식 경로 증분: krx_daily_ohlcv 마지막 날 이후 ~ end 의 XKRX 거래일.
+
+    거래일인데 KRX 가 0행이면 KrxDataNotReady (휴장으로 오인해 건너뛰지 않는다).
+    같은 원천 겹침 대조: 마지막 저장일을 다시 받아 값이 다르면 경고만 (재작성 없음).
+    """
     with db_conn() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT ticker, MAX(date) FROM price_history GROUP BY ticker")
-        return {r[0]: r[1] for r in cur.fetchall()}
-
-
-def ingest_all(start: str = DEFAULT_START, skip_if_done: bool = False,
-               full: bool = False) -> None:
-    """stocks 테이블 전종목 가격 수집. 기본 증분, --full 시 전체 재수집."""
+        cur.execute("SELECT MAX(date) FROM krx_daily_ohlcv")
+        last = cur.fetchone()[0]
+    if last is None:
+        raise RuntimeError('krx_daily_ohlcv 가 비어 있다 — scripts/krx_price_switch.py 를 먼저 실행')
+    days = sessions(last + timedelta(days=1), end)
+    log.info(f'가격 증분 (KRX 공식): {len(days)}개 거래일 ({last} 다음 ~ {end})')
     with db_conn() as conn:
-        if skip_if_done and _today_already_collected(conn):
-            log.info('오늘 데이터 이미 존재 — 건너뜀 (--skip-if-done)')
-            return
+        _, diff = K.store_day(conn.cursor(), last, K.fetch_day(last))
+    results = []
+    prev_d = last
+    for d in days:
+        rows = K.fetch_day(d)
+        if not rows:
+            raise K.KrxDataNotReady(f'{d} 는 XKRX 거래일인데 KRX 응답 0행 — 미게시')
+        with db_conn() as conn:
+            cur = conn.cursor()
+            K.store_day(cur, d, rows)
+            res = apply_day(cur, d, prev_d)
+        res['overlap_diff'] = diff
+        log.info(f'  {res}')
+        results.append(res)
+        prev_d = d
+    log.info('가격 증분 수집 완료')
+    return results
+
+
+def ingest_full_pykrx(start: str = DEFAULT_START) -> None:
+    """`--full` 전용: pykrx 전종목 전체 이력 재수집. **전 종목 과거 행 재작성.**
+
+    ⚠️ 2026-09-14 이후 pykrx 종가는 KRX 공식 종가가 아니다 — 실행하면 그 구간이 다시 오염된다.
+    """
+    with db_conn() as conn:
         cur = conn.cursor()
-        cur.execute(
-            "SELECT ticker FROM stocks WHERE is_excluded = FALSE ORDER BY ticker"
-        )
+        cur.execute("SELECT ticker FROM stocks WHERE is_excluded = FALSE ORDER BY ticker")
         tickers = [r[0] for r in cur.fetchall()]
-
-    if full:
-        log.info(f'가격 전체 재수집 (--full, pykrx): {len(tickers)}개 종목, {start}~')
-        for i, ticker in enumerate(tickers, 1):
-            n = collect_price_and_turnover(ticker, start=start,
-                                           rewrite_reason='full')
-            if i % 100 == 0:
-                log.info(f'  진행: {i}/{len(tickers)}  {ticker} ({n}행)')
-        log.info('가격 수집 완료')
-        return
-
-    last_dates = _last_dates()
-    log.info(f'가격 증분 수집 (pykrx): {len(tickers)}개 종목')
-    n_refetch = 0
+    log.info(f'가격 전체 재수집 (--full, pykrx): {len(tickers)}개 종목, {start}~')
     for i, ticker in enumerate(tickers, 1):
-        last = last_dates.get(ticker)
-        if last is None:
-            # 이력 없는 신규 종목 — 재작성이 아니라 최초 수집
-            n = collect_price_and_turnover(ticker, start=start,
-                                           rewrite_reason='new_ticker')
-        else:
-            n, refetched = collect_incremental(ticker, last)
-            n_refetch += int(refetched)
+        n = collect_price_and_turnover(ticker, start=start, rewrite_reason='full')
         if i % 100 == 0:
             log.info(f'  진행: {i}/{len(tickers)}  {ticker} ({n}행)')
-    log.info(f'가격 증분 수집 완료 (수정주가 조정 재수집: {n_refetch}종목)')
+    log.info('가격 수집 완료')
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument('--skip-if-done', action='store_true')
+    parser.add_argument('--skip-if-done', action='store_true',
+                        help='호환용. KRX 경로는 날짜 단위로 멱등이라 별도 동작 없음')
+    parser.add_argument('--end', default=None,
+                        help='YYYYMMDD. 기본 = 직전 XKRX 거래일 (KST 기준)')
     parser.add_argument('--full',         action='store_true',
-                        help='전종목 전체 이력 재수집 (과거 행 재작성 — 구 기본 동작)')
+                        help='pykrx 전종목 전체 이력 재수집 (과거 행 재작성 — 구 동작)')
     parser.add_argument('--from',         dest='start', default=DEFAULT_START,
                         help='--full 재수집 시작일 (기본 20140101)')
     args = parser.parse_args()
 
     require_schema(PRICE_INGEST, who='price_ingest')
 
-    ingest_all(start=args.start, skip_if_done=args.skip_if_done, full=args.full)
+    if args.full:
+        ingest_full_pykrx(start=args.start)
+        return
+    end = (datetime.strptime(args.end, '%Y%m%d').date() if args.end
+           else previous_session(K.today_kst()))
+    ingest_incremental_krx(end)
 
 
 if __name__ == '__main__':
