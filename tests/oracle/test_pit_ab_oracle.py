@@ -246,3 +246,46 @@ def test_rounding_reconcile():
     assert reconcile_rounding(1000.0, 0, 1001.0) == (1000.0, False)
     assert reconcile_rounding(1000.0, None, None) == (1000.0, False)
     assert rounding_tolerance(-6) == 500_000
+
+
+def _mini_instance(facts):
+    """합성 인스턴스: facts = [(local, ctx_id, value)], 문맥은 아래 고정 3개."""
+    ctx = '''
+<xbrli:context id="C_YTD"><xbrli:entity><xbrli:identifier scheme="x">1</xbrli:identifier><xbrli:segment>
+ <xbrldi:explicitMember dimension="ifrs-full:ConsolidatedAndSeparateFinancialStatementsAxis">ifrs-full:ConsolidatedMember</xbrldi:explicitMember>
+</xbrli:segment></xbrli:entity><xbrli:period><xbrli:startDate>2023-01-01</xbrli:startDate><xbrli:endDate>2023-06-30</xbrli:endDate></xbrli:period></xbrli:context>
+<xbrli:context id="C_3M"><xbrli:entity><xbrli:identifier scheme="x">1</xbrli:identifier><xbrli:segment>
+ <xbrldi:explicitMember dimension="ifrs-full:ConsolidatedAndSeparateFinancialStatementsAxis">ifrs-full:ConsolidatedMember</xbrldi:explicitMember>
+</xbrli:segment></xbrli:entity><xbrli:period><xbrli:startDate>2023-04-01</xbrli:startDate><xbrli:endDate>2023-06-30</xbrli:endDate></xbrli:period></xbrli:context>
+<xbrli:context id="C_RE"><xbrli:entity><xbrli:identifier scheme="x">1</xbrli:identifier><xbrli:segment>
+ <xbrldi:explicitMember dimension="ifrs-full:ConsolidatedAndSeparateFinancialStatementsAxis">ifrs-full:ConsolidatedMember</xbrldi:explicitMember>
+ <xbrldi:explicitMember dimension="ifrs-full:ComponentsOfEquityAxis">ifrs-full:RetainedEarningsMember</xbrldi:explicitMember>
+</xbrli:segment></xbrli:entity><xbrli:period><xbrli:startDate>2023-01-01</xbrli:startDate><xbrli:endDate>2023-06-30</xbrli:endDate></xbrli:period></xbrli:context>'''
+    body = ''.join(f'<ifrs-full:{l} contextRef="{c}" unitRef="KRW" decimals="0">{v}</ifrs-full:{l}>' for l, c, v in facts)
+    return (f'<xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance" '
+            f'xmlns:xbrldi="http://xbrl.org/2006/xbrldi" xmlns:ifrs-full="http://xbrl.ifrs.org/taxonomy/2021-03-24/ifrs-full">'
+            f'{ctx}{body}</xbrli:xbrl>').encode()
+
+
+def test_dividends_only_from_cash_flow_element():
+    """자본변동표 DividendsPaid 만 있으면 배당금지급은 결측 (대체 금지). 현금흐름 요소가 있으면 그 값."""
+    only_sce = _mini_instance([('DividendsPaid', 'C_YTD', '-500'), ('Revenue', 'C_YTD', '1000')])
+    accts = {e.account_nm for e in parse_xbrl_instance(only_sce, report_type='H1')}
+    assert '배당금지급' not in accts and '매출액' in accts
+    both = _mini_instance([('DividendsPaid', 'C_YTD', '-500'),
+                           ('DividendsPaidClassifiedAsFinancingActivities', 'C_YTD', '500')])
+    e = [e for e in parse_xbrl_instance(both, report_type='H1') if e.account_nm == '배당금지급']
+    assert [x.amount for x in e] == [500.0]
+
+
+def test_cumulative_context_and_dimension_filter():
+    """H1: 3개월 문맥·자본구성요소 축 문맥이 절댓값이 더 커도 누계 주 문맥을 고른다."""
+    inst = _mini_instance([('Revenue', 'C_YTD', '1000'), ('Revenue', 'C_3M', '5000'),
+                           ('ProfitLoss', 'C_YTD', '100'), ('ProfitLoss', 'C_RE', '9999')])
+    got = {e.account_nm: e.amount for e in parse_xbrl_instance(inst, report_type='H1')
+           if e.period_type == 'current'}
+    assert got == {'매출액': 1000.0, '당기순이익': 100.0}
+    # Q1 로 읽으면 6개월 누계는 기대 길이(3개월)가 아니므로 3개월 문맥이 당기
+    got_q = {e.account_nm: e.amount for e in parse_xbrl_instance(inst, report_type='Q1')
+             if e.period_type == 'current'}
+    assert got_q == {'매출액': 5000.0}

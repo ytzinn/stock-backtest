@@ -128,11 +128,14 @@ _BS_ACCOUNTS = {
     '리스부채', '비유동리스부채', '리스부채합계',
 }
 
-# 같은 표준 계정에 여러 요소가 있을 때의 우선순위 (앞이 우선). 목록에 없는 계정은 절댓값 최대.
-# 배당금지급: 현금흐름표 요소가 자본변동표 요소(`DividendsPaid`, 부호 반대)보다 우선 —
-#   2026-12-17 대조 035200 H1 2023·128940 Q3 2022 에서 종전 파서가 자본변동표 값을 집었다.
+# 이 표에 있는 계정은 **나열된 요소만** 쓴다 (앞이 우선). 표에 없는 계정은 절댓값 최대.
+# 배당금지급: 현금흐름표 요소만. `DividendsPaid` 는 대개 자본변동표 요소(부호 반대)다 —
+#   2026-12-17 대조 035200 H1 2023·128940 Q3 2022 에서 종전 파서가 자본변동표 값을 집었고,
+#   §3.4 검증(정정 없는 키 480개)에서 현금흐름 요소가 없어 `DividendsPaid` 로 대체한 칸은
+#   부호·금액이 저장값과 달랐다 (241590 FY2020, 001540 Q3 2023, 300720 Q3 2022 등).
+#   대체하지 않고 없음으로 둔다 → 그 칸은 원본 미상(노출 창 제외).
 _ELEMENT_PRIORITY: dict[str, tuple[str, ...]] = {
-    '배당금지급': ('DividendsPaidClassifiedAsFinancingActivities', 'DividendsPaid'),
+    '배당금지급': ('DividendsPaidClassifiedAsFinancingActivities',),
 }
 
 # 보고서 종류별 당기 기간 길이(개월) — 손익·현금흐름은 **누계** 문맥만 당기로 본다.
@@ -315,8 +318,8 @@ def parse_xbrl_instance(instance: bytes, *, report_type: str) -> list[XbrlEntry]
     - 문맥: 연결/별도 축 **만** 있는 문맥(또는 축 없음)만 쓴다. 다른 축(부문·지역·
       자본구성요소·재작성)이 붙은 문맥은 주 재무제표 값이 아니다.
     - 기간: instant = 당기말, duration = 보고서 종류별 누계 길이 (EXPECTED_MONTHS).
-    - 같은 (account_nm, fs_div, period) 후보: _ELEMENT_PRIORITY 가 있으면 그 순서,
-      없으면 절댓값 최대. BS 계정은 instant 우선.
+    - 같은 (account_nm, fs_div, period) 후보: _ELEMENT_PRIORITY 에 있는 계정은 나열된 요소만
+      (없으면 그 계정 결측), 없는 계정은 절댓값 최대. BS 계정은 instant 우선.
     - decimals 를 그대로 기록한다 (반올림 정밀도 — reconcile_rounding 참조).
     """
     if report_type not in EXPECTED_MONTHS:
@@ -384,7 +387,9 @@ def parse_xbrl_instance(instance: bytes, *, report_type: str) -> list[XbrlEntry]
         prio = _ELEMENT_PRIORITY.get(account_nm)
         if prio:
             ranked = [c for name in prio for c in pool if c[3] == name]
-            pool = ranked[:1] if ranked else pool
+            if not ranked:
+                continue          # 허용 요소 없음 — 다른 요소로 대체하지 않는다
+            pool = ranked[:1]
         best = max(pool, key=lambda c: abs(c[1]))
         _, amount, decimals, xbrl_local = best
         entries.append(XbrlEntry(
