@@ -247,6 +247,12 @@ def plan_day(today: dict[str, dict], prev: dict[str, dict], have_history: set[st
     return out
 
 
+def active_tickers(cur) -> set[str]:
+    """가격 수집 대상 = stocks.is_excluded = FALSE (종전 pykrx 경로와 같은 범위)."""
+    cur.execute("SELECT ticker FROM stocks WHERE is_excluded = FALSE")
+    return {r[0] for r in cur.fetchall()}
+
+
 def active_holds(cur) -> set[str]:
     """활성 보류 종목 (price_hold.resolved_at IS NULL). 이 종목들은 새 행을 쓰지 않는다."""
     cur.execute("SELECT DISTINCT ticker FROM price_hold WHERE resolved_at IS NULL")
@@ -265,7 +271,9 @@ def apply_day(cur, d: date, prev_d: date) -> dict:
     if cur.fetchone():
         log.info(f'{d}: price_history 에 이미 있음 — 건너뜀')
         return {'date': str(d), 'skipped': True}
-    today, prev = _krx_day(cur, d), _krx_day(cur, prev_d)
+    active = active_tickers(cur)
+    today = {t: r for t, r in _krx_day(cur, d).items() if t in active}
+    prev = _krx_day(cur, prev_d)
     cur.execute("SELECT DISTINCT ticker FROM price_history WHERE ticker = ANY(%s)", (list(today),))
     have = {r[0] for r in cur.fetchall()}
     plan = plan_day(today, prev, have, active_holds(cur))
@@ -275,7 +283,22 @@ def apply_day(cur, d: date, prev_d: date) -> dict:
     for t, (reason, detail) in plan['hold'].items():
         K.add_hold(cur, t, d, reason, detail)
         log.warning(f'{t} {d} 보류 ({reason}): {detail}')
-    rows = [K.adjust_series([today[t]], [])[0] for t in plan['insert']]
+    rows = []
+    for t in plan['insert']:
+        if t in have:
+            rows.append(K.adjust_series([today[t]], [])[0])
+            continue
+        # 이력 없는 활성 종목 (신규 상장·stocks 신규 편입): krx_daily_ohlcv 에 있는 구간 전체.
+        # 재작성이 아니라 최초 수집이다 ('new_ticker'). 그 구간에 이상 계수가 있으면 보류.
+        cur.execute("SELECT MIN(date) FROM krx_daily_ohlcv WHERE ticker = %s", (t,))
+        first = cur.fetchone()[0]
+        s = K.load_series(cur, t, first, d)
+        ev = K.detect_events(s, sessions(first, d))
+        bad = [e for e in ev if e.kind == 'anomaly']
+        if bad:
+            K.add_hold(cur, t, bad[0].date, bad[0].reason, f'신규 이력 구간 factor={bad[0].factor:.6f}')
+            continue
+        rows.extend(K.adjust_series(s, ev))
     n = _insert_new_rows(cur, rows)
     return {'date': str(d), 'inserted': n, 'rescaled': sorted(plan['rescale']),
             'held_new': sorted(plan['hold']), 'held_skipped': len(plan['skipped_hold'])}

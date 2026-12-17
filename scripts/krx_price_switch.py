@@ -10,6 +10,8 @@
   hold(anchor)   기존 9/11 행 ≠ KRX 9/11 × 이후 계수 누적 (상대 차 > ANCHOR_TOL)
                  → 이어붙이면 9/11 이전 행도 고쳐야 한다. 이번 범위(9/11 이전 행 변경 0) 밖이라 보류
   replace        9/14~end 행을 KRX 수정주가로 upsert, 신규 날짜는 삽입
+대상 = stocks.is_excluded = FALSE (종전 pykrx 경로와 같은 범위). 스팩·리츠 등 제외 종목과
+stocks 에 없는 코드는 건너뛴다.
 9/11 이전 행은 쓰지 않는다 — write_rows 가 KRX_OFFICIAL_FROM 이전 날짜를 거부하고,
 적용 후 `date < 9/14 AND updated_at >= 시작시각` 이 0 인지 검사한다.
 """
@@ -69,6 +71,10 @@ def plan(end: date) -> dict:
         for row in cur.fetchall():
             r = dict(zip(names, row))
             series[r['ticker']].append(r)
+        active = PI.active_tickers(cur)
+        out_scope = sorted(t for t in series if t not in active)
+        for t in out_scope:
+            del series[t]
         cur.execute("SELECT ticker, close FROM price_history WHERE date = %s", (ANCHOR,))
         anchor = {t: c for t, c in cur.fetchall()}
         cur.execute("SELECT DISTINCT ticker FROM price_history WHERE date < %s", (START,))
@@ -110,7 +116,8 @@ def plan(end: date) -> dict:
             out['events_normal'][t] = [(str(e.date), f'{e.factor:.6f}') for e in ev]
     out['not_in_krx'] = {t: n for t, n in ph_new.items() if t not in series}
     out['summary'] = {
-        'tickers_krx': len(series), 'replace': len(out['replace']),
+        'tickers_krx_in_scope': len(series), 'out_of_scope_skipped': len(out_scope),
+        'replace': len(out['replace']),
         'replace_rows': sum(out['replace'].values()),
         'hold': len(out['hold']),
         'hold_by_reason': _count(v['reason'] for v in out['hold'].values()),
