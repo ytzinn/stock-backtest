@@ -179,6 +179,6 @@ def test_extra_holiday_not_a_session():
     pytest.importorskip('exchange_calendars')
     from ingest.calendar_kr import is_extra_holiday, sessions
     assert sessions(date(2026, 7, 16), date(2026, 7, 20)) == [date(2026, 7, 16), date(2026, 7, 20)]
-    assert date(2028, 7, 17) not in sessions(date(2028, 7, 14), date(2028, 7, 18))      # 월요일
+    assert is_extra_holiday(date(2028, 7, 17))      # 월요일 (달력 기본 범위가 1년 앞까지라 sessions 로는 확인 불가)
     assert date(2025, 7, 17) in sessions(date(2025, 7, 16), date(2025, 7, 18))          # 재지정 전
     assert is_extra_holiday(date(2031, 7, 17)) and not is_extra_holiday(date(2025, 7, 17))
