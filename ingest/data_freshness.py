@@ -76,6 +76,12 @@ def after(state_path: str, end: date, errors: list[str]) -> list[str]:
         rescaled = cur.fetchone()[0]
         cur.execute('SELECT ticker, since, reason FROM price_hold WHERE created_at >= %s ORDER BY ticker', (t0,))
         new_holds = [(r[0], str(r[1]), r[2]) for r in cur.fetchall()]
+        cur.execute("""
+            SELECT h.ticker, MIN(h.since), MIN(h.reason), MAX(p.date)
+            FROM price_hold h LEFT JOIN price_history p ON p.ticker = h.ticker
+            WHERE h.resolved_at IS NULL GROUP BY h.ticker ORDER BY h.ticker""")
+        holds_list = [{'ticker': t, 'since': str(s_), 'reason': r, 'price_last_date': str(pl) if pl else None}
+                      for t, s_, r, pl in cur.fetchall()]
         cur.execute('SELECT COUNT(*) FROM stock_listing_events WHERE id > %s', (b['stock_listing_events']['max_id'],))
         tables['stock_listing_events']['rows_added'] = cur.fetchone()[0]
 
@@ -87,6 +93,12 @@ def after(state_path: str, end: date, errors: list[str]) -> list[str]:
         'price_lag_sessions': lag,
         'price_tickers_rescaled': rescaled,
         'price_holds_active': a['_holds_active'], 'price_holds_new': new_holds,
+        'price_holds': {
+            'meaning': '가격 결측(데이터 보류) — 수정계수 이상으로 적재를 멈춘 종목. '
+                       '상장폐지·거래정지가 아니다. 이 종목의 price_last_date 이후 가격 부재를 '
+                       '수익률 0·상폐·정지로 해석하지 말 것 (연구 run_meta 에 그대로 옮길 것)',
+            'tickers': holds_list,
+        },
         'tables': tables, 'errors': errors,
         'note': 'financials_pit·disclosures 수집은 정지 중 (PIT-A/B 설계서 처리 전, 2026-12-17)',
     }
