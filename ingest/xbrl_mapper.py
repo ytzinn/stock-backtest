@@ -2,7 +2,7 @@
 DART XBRL 인스턴스 문서 파싱 + IFRS 계정명 → 표준 account_nm 매핑.
 
 주요 진입점:
-    parse_xbrl_zip(zip_bytes)  → list[XbrlEntry]
+    parse_xbrl_zip(zip_bytes, report_type=...)  → list[XbrlEntry]   (parse_xbrl_instance: 인스턴스 바이트)
     auto_scale(entries, db_amounts) → int   # 단위 스케일 자동 감지 (1 / 1_000 / 1_000_000)
     entries_to_amounts(entries, scale) → dict[(account_nm, fs_div, period_type), float]
 
@@ -19,6 +19,7 @@ import logging
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from datetime import date
 
 log = logging.getLogger(__name__)
 
@@ -105,6 +106,10 @@ XBRL_TO_ACCOUNT: dict[str, str] = {
     'CashFlowsFromUsedInFinancingActivities':           '재무활동현금흐름',
     'IncreaseDecreaseInCashAndCashEquivalents':         '현금및현금성자산순증감',
     'PurchaseOfPropertyPlantAndEquipment':              '유형자산취득',
+    # 현금흐름표 배당금지급 = DividendsPaidClassifiedAsFinancingActivities.
+    # `DividendsPaid` 는 대개 **자본변동표** 요소다 (부호 반대: 자본 감소 −). 파서는
+    # _ELEMENT_PRIORITY 로 현금흐름표 요소를 먼저 고른다 (부록 B, 2026-12-17).
+    'DividendsPaidClassifiedAsFinancingActivities':     '배당금지급',
     'DividendsPaid':                                    '배당금지급',
     'InterestPaid':                                     '이자지급',
     'IncomeTaxesPaidRefund':                            '법인세납부',
@@ -122,6 +127,23 @@ _BS_ACCOUNTS = {
     '단기차입금', '유동성장기부채', '장기차입금', '사채', '유동성사채',
     '리스부채', '비유동리스부채', '리스부채합계',
 }
+
+# 같은 표준 계정에 여러 요소가 있을 때의 우선순위 (앞이 우선). 목록에 없는 계정은 절댓값 최대.
+# 배당금지급: 현금흐름표 요소가 자본변동표 요소(`DividendsPaid`, 부호 반대)보다 우선 —
+#   2026-12-17 대조 035200 H1 2023·128940 Q3 2022 에서 종전 파서가 자본변동표 값을 집었다.
+_ELEMENT_PRIORITY: dict[str, tuple[str, ...]] = {
+    '배당금지급': ('DividendsPaidClassifiedAsFinancingActivities', 'DividendsPaid'),
+}
+
+# 보고서 종류별 당기 기간 길이(개월) — 손익·현금흐름은 **누계** 문맥만 당기로 본다.
+# `fnlttSinglAcntAll` 저장값(dart_ingest._upsert_financials)이 반기·분기 손익에
+# thstrm_add_amount(누계)를, 현금흐름에 누계를 쓰기 때문이다. 3개월 문맥은 버린다.
+EXPECTED_MONTHS: dict[str, int] = {'FY': 12, 'H1': 6, 'Q1': 3, 'Q3': 9}
+_DURATION_TOL_DAYS = 20
+
+# 연결/별도 구분 축. 이 축 말고 **다른 축이 하나라도 붙은 문맥은 버린다**
+# (부문·지역·자본구성요소·재작성 축 등 — 2026-12-17 대조 014680·029480·007340).
+FS_DIMENSION = 'ConsolidatedAndSeparateFinancialStatementsAxis'
 
 # 단위 스케일 자동 감지에 사용할 안정적 기준 계정
 _SCALE_REF_ACCOUNTS = ['자산총계', '부채총계', '자본총계']
@@ -146,13 +168,13 @@ def _split_tag(tag: str) -> tuple[str, str]:
     return '', tag
 
 
-def _parse_contexts(root: ET.Element) -> tuple[dict[str, dict], str | None, str | None]:
+def _parse_contexts(root: ET.Element) -> dict[str, dict]:
     """
     context 요소들을 파싱해 {id → meta_dict} 반환.
-    meta_dict = {fs_div, period_date, is_instant}
-    당기/전기 기준일도 함께 반환.
+    meta_dict = {fs_div, start, end, instant, is_instant, extra_dims}
+      - start/end/instant: 'YYYY-MM-DD' 문자열 또는 None
+      - extra_dims: 연결/별도 축 밖의 차원 수 (explicit + typed). 0 이 아니면 주 재무제표 값이 아니다.
     """
-    FS_DIMENSION        = 'ConsolidatedAndSeparateFinancialStatementsAxis'
     CONSOLIDATED_MEMBER = 'ConsolidatedMember'
     SEPARATE_MEMBER     = 'SeparateMember'
 
@@ -166,8 +188,8 @@ def _parse_contexts(root: ET.Element) -> tuple[dict[str, dict], str | None, str 
             continue
 
         fs_div = 'UNKNOWN'
-        period_date = ''
-        is_instant = False
+        start = end = instant = None
+        extra_dims = 0
 
         for child in elem.iter():
             _, child_local = _split_tag(child.tag)
@@ -179,48 +201,101 @@ def _parse_contexts(root: ET.Element) -> tuple[dict[str, dict], str | None, str 
                         fs_div = 'CFS'
                     elif SEPARATE_MEMBER in val:
                         fs_div = 'OFS'
+                else:
+                    extra_dims += 1
+            elif child_local == 'typedMember':
+                extra_dims += 1
             elif child_local == 'instant':
-                period_date = (child.text or '').strip()
-                is_instant = True
+                instant = (child.text or '').strip()[:10]
+            elif child_local == 'startDate':
+                start = (child.text or '').strip()[:10]
             elif child_local == 'endDate':
-                if not is_instant:
-                    period_date = (child.text or '').strip()
+                end = (child.text or '').strip()[:10]
 
         contexts[ctx_id] = {
             'fs_div':     fs_div,
-            'period_date': period_date,
-            'is_instant':  is_instant,
+            'start':      start,
+            'end':        end,
+            'instant':    instant,
+            'is_instant': instant is not None,
+            'extra_dims': extra_dims,
         }
-
-    # 가장 늦은 날짜 = 당기, 두 번째 = 전기
-    all_dates = sorted(
-        {c['period_date'] for c in contexts.values() if c.get('period_date')},
-        reverse=True,
-    )
-    current_date = all_dates[0] if len(all_dates) >= 1 else None
-    prior_date   = all_dates[1] if len(all_dates) >= 2 else None
-    return contexts, current_date, prior_date
+    return contexts
 
 
-def _resolve_period(ctx: dict, current_date: str | None, prior_date: str | None) -> str | None:
-    pd = ctx.get('period_date', '')
-    if pd == current_date:
+def _d(s: str | None) -> date | None:
+    try:
+        return date.fromisoformat(s) if s else None
+    except ValueError:
+        return None
+
+
+def _months_match(start: str | None, end: str | None, months: int) -> bool:
+    """[start, end] 길이가 months 개월(±20일)인가. 누계 문맥 판정용."""
+    sd, ed = _d(start), _d(end)
+    if sd is None or ed is None:
+        return False
+    days = (ed - sd).days + 1
+    return abs(days - months * 365.25 / 12) <= _DURATION_TOL_DAYS
+
+
+def _one_year_before(d: date) -> date:
+    try:
+        return d.replace(year=d.year - 1)
+    except ValueError:          # 2/29
+        return d.replace(year=d.year - 1, day=28)
+
+
+def _period_end(contexts: dict[str, dict], report_type: str) -> str | None:
+    """당기 기간말 = 기대 길이(누계)인 duration 문맥의 가장 늦은 종료일.
+
+    종전은 '모든 문맥의 가장 늦은 날짜'였다 — 종료일만 보므로 같은 종료일의
+    3개월·누계 문맥을 가르지 못했다 (부록 B.1). 기대 길이 문맥이 없으면
+    (결산월 변경 등 비표준 기간) None → 당기 값 없음(복구 안 함, fail-closed).
+    """
+    months = EXPECTED_MONTHS[report_type]
+    ends = [c['end'] for c in contexts.values()
+            if c['extra_dims'] == 0 and not c['is_instant']
+            and _months_match(c['start'], c['end'], months)]
+    return max(ends) if ends else None
+
+
+def _resolve_period(ctx: dict, report_type: str, current_end: str | None) -> str | None:
+    """문맥 → 'current' | 'prior' | None.
+
+    - 다른 차원이 붙은 문맥은 None (부문·자본구성요소·재작성 축)
+    - instant: 당기말 = current, 1년 전 같은 날 = prior
+    - duration: 기대 길이(FY 12·H1 6·Q1 3·Q3 9개월 누계)이고 종료일이 당기말 = current,
+      1년 전 = prior. 3개월(분기 단독) 문맥은 None.
+    """
+    if ctx.get('extra_dims', 0) or current_end is None:
+        return None
+    cur = _d(current_end)
+    prior = _one_year_before(cur)
+    if ctx['is_instant']:
+        d = _d(ctx['instant'])
+        if d == cur:
+            return 'current'
+        if d == prior:
+            return 'prior'
+        return None
+    if not _months_match(ctx['start'], ctx['end'], EXPECTED_MONTHS[report_type]):
+        return None
+    d = _d(ctx['end'])
+    if d == cur:
         return 'current'
-    if pd == prior_date:
+    if d is not None and abs((d - prior).days) <= 3:
         return 'prior'
     return None
 
 
 # ── 공개 API ──────────────────────────────────────────────────────────────────
 
-def parse_xbrl_zip(zip_bytes: bytes) -> list[XbrlEntry]:
+def parse_xbrl_zip(zip_bytes: bytes, *, report_type: str) -> list[XbrlEntry]:
     """
-    XBRL ZIP 바이트를 파싱해 XbrlEntry 목록 반환.
-
-    - context → CFS/OFS + current/prior 분류
-    - XBRL_TO_ACCOUNT 매핑으로 표준 account_nm 변환
-    - 동일 (account_nm, fs_div, period_type) 조합: 절댓값이 큰 것 우선 (단, BS 계정은 instant 우선)
-    - 매핑 없는 XBRL 태그는 무시 (디버그 레벨 로그)
+    XBRL ZIP 바이트를 파싱해 XbrlEntry 목록 반환. report_type('FY'|'H1'|'Q1'|'Q3') 필수 —
+    당기 문맥의 기대 길이(누계 개월)를 정한다. 기본값을 두지 않는다: 종전 파서는 보고서
+    종류를 몰라 반기·분기의 3개월·누계 문맥을 가르지 못했다 (부록 B.1).
     """
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
         xbrl_files = [n for n in zf.namelist() if n.lower().endswith('.xbrl')]
@@ -229,15 +304,36 @@ def parse_xbrl_zip(zip_bytes: bytes) -> list[XbrlEntry]:
             return []
         # 여러 .xbrl가 있으면 가장 큰 파일(인스턴스 문서) 선택
         xbrl_name = max(xbrl_files, key=lambda n: zf.getinfo(n).file_size)
-        try:
-            root = ET.fromstring(zf.read(xbrl_name))
-        except ET.ParseError as e:
-            log.warning(f'parse_xbrl_zip: XML 파싱 실패 — {e}')
-            return []
+        instance = zf.read(xbrl_name)
+    return parse_xbrl_instance(instance, report_type=report_type)
 
-    contexts, current_date, prior_date = _parse_contexts(root)
+
+def parse_xbrl_instance(instance: bytes, *, report_type: str) -> list[XbrlEntry]:
+    """
+    XBRL 인스턴스 문서(바이트) → XbrlEntry 목록.
+
+    - 문맥: 연결/별도 축 **만** 있는 문맥(또는 축 없음)만 쓴다. 다른 축(부문·지역·
+      자본구성요소·재작성)이 붙은 문맥은 주 재무제표 값이 아니다.
+    - 기간: instant = 당기말, duration = 보고서 종류별 누계 길이 (EXPECTED_MONTHS).
+    - 같은 (account_nm, fs_div, period) 후보: _ELEMENT_PRIORITY 가 있으면 그 순서,
+      없으면 절댓값 최대. BS 계정은 instant 우선.
+    - decimals 를 그대로 기록한다 (반올림 정밀도 — reconcile_rounding 참조).
+    """
+    if report_type not in EXPECTED_MONTHS:
+        raise ValueError(f'parse_xbrl_instance: 알 수 없는 report_type {report_type!r}')
+    try:
+        root = ET.fromstring(instance)
+    except ET.ParseError as e:
+        log.warning(f'parse_xbrl_instance: XML 파싱 실패 — {e}')
+        return []
+
+    contexts = _parse_contexts(root)
     if not contexts:
-        log.debug('parse_xbrl_zip: context 요소 없음')
+        log.debug('parse_xbrl_instance: context 요소 없음')
+        return []
+    current_end = _period_end(contexts, report_type)
+    if current_end is None:
+        log.info(f'parse_xbrl_instance: {report_type} 기대 길이 누계 문맥 없음 — 당기 값 없음')
         return []
 
     # (account_nm, fs_div, period_type) → 후보 목록 (is_instant, amount, decimals, xbrl_local)
@@ -252,14 +348,13 @@ def parse_xbrl_zip(zip_bytes: bytes) -> list[XbrlEntry]:
         if ctx is None:
             continue
 
-        period = _resolve_period(ctx, current_date, prior_date)
+        period = _resolve_period(ctx, report_type, current_end)
         if period is None:
-            continue  # 당기/전기 외 다른 기간
+            continue  # 당기/전기 외 다른 기간·다른 축
 
         _, local = _split_tag(elem.tag)
         account_nm = XBRL_TO_ACCOUNT.get(local)
         if account_nm is None:
-            log.debug(f'  미매핑 XBRL 태그: {local}')
             continue
 
         raw = (elem.text or '').strip()
@@ -272,26 +367,24 @@ def parse_xbrl_zip(zip_bytes: bytes) -> list[XbrlEntry]:
 
         decimals_str = elem.get('decimals')
         try:
-            decimals = int(decimals_str) if decimals_str else None
+            decimals = int(decimals_str) if decimals_str and decimals_str != 'INF' else None
         except ValueError:
             decimals = None
 
-        fs_div = ctx['fs_div']
-        is_instant = ctx['is_instant']
-        key = (account_nm, fs_div, period)
-        candidates.setdefault(key, []).append((is_instant, amount, decimals, local))
+        key = (account_nm, ctx['fs_div'], period)
+        candidates.setdefault(key, []).append((ctx['is_instant'], amount, decimals, local))
 
-    # 후보 중 최선 선택:
-    #   BS 계정 → instant(기말 잔액) 우선, 없으면 가장 큰 절댓값
-    #   IS/CF 계정 → 가장 큰 절댓값 (duration이 여러 개일 경우)
     entries: list[XbrlEntry] = []
     for (account_nm, fs_div, period), cands in candidates.items():
         if account_nm in _BS_ACCOUNTS:
-            instant_cands = [c for c in cands if c[0]]  # is_instant=True
+            instant_cands = [c for c in cands if c[0]]
             pool = instant_cands if instant_cands else cands
         else:
             pool = cands
-        # 절댓값 기준 최대
+        prio = _ELEMENT_PRIORITY.get(account_nm)
+        if prio:
+            ranked = [c for name in prio for c in pool if c[3] == name]
+            pool = ranked[:1] if ranked else pool
         best = max(pool, key=lambda c: abs(c[1]))
         _, amount, decimals, xbrl_local = best
         entries.append(XbrlEntry(
@@ -303,8 +396,31 @@ def parse_xbrl_zip(zip_bytes: bytes) -> list[XbrlEntry]:
             decimals=decimals,
         ))
 
-    log.debug(f'parse_xbrl_zip: {len(entries)}개 XbrlEntry 추출 (current_date={current_date})')
+    log.debug(f'parse_xbrl_instance: {len(entries)}개 XbrlEntry 추출 (current_end={current_end})')
     return entries
+
+
+def rounding_tolerance(decimals: int | None, scale: int = 1) -> float:
+    """XBRL decimals 가 뜻하는 반올림 허용 오차(DB 단위). decimals=-3 → 500원.
+
+    decimals 가 0 이상이거나 없으면 0.5 (원 단위 정수 비교).
+    """
+    if decimals is None or decimals >= 0:
+        return 0.5 / scale
+    return 0.5 * (10 ** (-decimals)) / scale
+
+
+def reconcile_rounding(xbrl_amount: float, decimals: int | None,
+                       db_amount: float | None, scale: int = 1) -> tuple[float, bool]:
+    """XBRL 값이 DB(원 단위) 값과 XBRL 정밀도 안에서 같으면 DB 값을 돌려준다.
+
+    반환: (저장할 값, 반올림으로 맞췄는가). `decimals=-3` XBRL 은 천원 단위로 반올림돼
+    있어 원 단위 저장값과 1,000원 미만 차이가 난다 — 이것을 "정정으로 값이 바뀜"으로
+    읽으면 안 된다 (부록 B.1 세 번째 결함, 377740 Q3 2025).
+    """
+    if db_amount is not None and abs(xbrl_amount - db_amount) <= rounding_tolerance(decimals, scale):
+        return float(db_amount), (xbrl_amount != db_amount)
+    return xbrl_amount, False
 
 
 def auto_scale(
