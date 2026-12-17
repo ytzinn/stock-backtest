@@ -9,6 +9,7 @@ import logging
 from datetime import date, datetime, timezone
 
 import FinanceDataReader as fdr
+import pandas as pd
 
 from ingest.connection import db_conn
 from ingest.price_ingest import collect_price_and_turnover
@@ -20,8 +21,29 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(mess
 log = logging.getLogger(__name__)
 
 
+def _to_date(v) -> date | None:
+    """FDR 날짜 칸 → date. 결측(NaT·NaN·None·빈 문자열)은 None.
+
+    `[수정 2026-12-17]` 종전에는 FDR 값을 그대로 넘겨 pandas NaT 가 문자열 'NaT' 로
+    SQL 에 들어가 `InvalidDatetimeFormat` 으로 잡 전체가 죽었다 (2026-10 중순부터,
+    상장일 미상 신규 상폐 건 — 펀드·KONEX 등).
+    """
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    try:
+        if pd.isna(v):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    return pd.Timestamp(v).date()
+
+
 def collect_delisting_universe() -> list[dict]:
-    """FDR KRX-DELISTING으로 상장폐지 종목 목록 수집."""
+    """FDR KRX-DELISTING으로 상장폐지 종목 목록 수집. 날짜는 date 또는 None."""
     df = fdr.StockListing('KRX-DELISTING')
     result = []
     for _, row in df.iterrows():
@@ -32,11 +54,44 @@ def collect_delisting_universe() -> list[dict]:
             'ticker':        ticker,
             'corp_name':     str(row.get('Name',          '')).strip(),
             'market':        str(row.get('Market',        '')).strip(),
-            'listed_date':   row.get('ListingDate'),
-            'delisted_date': row.get('DelistingDate'),
+            'listed_date':   _to_date(row.get('ListingDate')),
+            'delisted_date': _to_date(row.get('DelistingDate')),
             'delist_reason': str(row.get('Reason',        '')).strip(),
         })
     return result
+
+
+def _fill_listed_date(cur, item: dict) -> str:
+    """listed_date 결측을 DB 의 기존 값으로 채운다 (item 을 직접 고친다).
+
+    순서: ① stocks.listed_date ② 같은 종목의 직전 'listed' 이벤트 listed_date
+    (상폐일 이전 것 중 최신). 못 찾으면 None 그대로 둔다.
+    반환: 'source' | 'stocks' | 'listed_event' | 'null' — 집계용.
+
+    NULL 이어도 시점별 유니버스는 영향이 없다 — 유니버스·상폐 판정은 이벤트의
+    delisted_date 만 읽고, 상장기간은 stocks.listed_date → 가격이력 프록시
+    (CORR-HARD-001) 로 판정한다.
+    """
+    if item['listed_date'] is not None:
+        return 'source'
+    cur.execute("SELECT listed_date FROM stocks WHERE ticker = %s", (item['ticker'],))
+    row = cur.fetchone()
+    if row and row[0] is not None:
+        item['listed_date'] = row[0]
+        return 'stocks'
+    cur.execute(
+        """
+        SELECT MAX(listed_date) FROM stock_listing_events
+        WHERE ticker = %s AND event_type = 'listed' AND listed_date IS NOT NULL
+          AND (%s::date IS NULL OR listed_date <= %s::date)
+        """,
+        (item['ticker'], item['delisted_date'], item['delisted_date']),
+    )
+    row = cur.fetchone()
+    if row and row[0] is not None:
+        item['listed_date'] = row[0]
+        return 'listed_event'
+    return 'null'
 
 
 def _upsert_delisted_stock(cur, item: dict) -> int:
@@ -80,11 +135,20 @@ def ingest_delisting_universe() -> None:
     started = datetime.now(timezone.utc)
     items = collect_delisting_universe()
     inserted = skipped = 0
+    no_delist_date = 0
+    listed_fill: dict[str, int] = {}
     with db_conn() as conn:
         cur = conn.cursor()
         cur.execute('SELECT COALESCE(MAX(id), 0) FROM stock_listing_events')
         before_max_id = cur.fetchone()[0]
         for item in items:
+            # 상폐일 없는 상폐 행은 판정에 쓸 수 없고, 자연키의 NULL 은 서로 다르게
+            # 취급돼 실행마다 중복 행이 쌓인다 — 넣지 않고 센다.
+            if item['delisted_date'] is None:
+                no_delist_date += 1
+                continue
+            how = _fill_listed_date(cur, item)
+            listed_fill[how] = listed_fill.get(how, 0) + 1
             if _upsert_delisted_stock(cur, item):
                 inserted += 1
             else:
@@ -114,6 +178,14 @@ def ingest_delisting_universe() -> None:
         started.isoformat(timespec='seconds'), len(items), inserted, skipped,
         latest, (datetime.now(timezone.utc) - started).total_seconds(),
     )
+    filled = listed_fill.get('stocks', 0) + listed_fill.get('listed_event', 0)
+    if filled or listed_fill.get('null') or no_delist_date:
+        log.info(
+            '[delisting] 상장일 결측: stocks 로 채움 %d · listed 이벤트로 채움 %d · '
+            'NULL 유지 %d | 상폐일 결측으로 제외 %d',
+            listed_fill.get('stocks', 0), listed_fill.get('listed_event', 0),
+            listed_fill.get('null', 0), no_delist_date,
+        )
     if inserted > INSERT_WARN_THRESHOLD:
         log.warning('[경고1] 신규 삽입 %d건 > 임계 %d — 소스 스펙 변화나 제약 무력화 의심',
                     inserted, INSERT_WARN_THRESHOLD)
