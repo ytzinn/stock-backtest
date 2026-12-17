@@ -196,3 +196,12 @@
   `--i-understand-this-wipes-financials` 와 대화형 확인 문구("WIPE FINANCIALS")가 모두 있어야 진행, 아니면 DB 접속 전 exit 2.
   `--dry-run` 은 가드 없음. 호출처 확인: 저장소 코드 0, 서버 crontab 0, systemd 타이머(portfolio-collect·portfolio-weekly 등) 0,
   ~/portfolio·~/project-management 0 (문서·테스트의 이름 언급만).
+
+## 2026-12-17 — 세션 종료 상태
+
+- 완료: KRX 스냅샷·시총(9/11~) 백필, 가격 원천 KRX 공식 전환(9/14~ 교체), 보류 69개 사 해제(남은 E 2), 상장폐지 NaT 수정·적재,
+  종목 마스터 증분(63개 추가)·신규 종목 가격, 결측 전수 검사·채우기(2014-02-14 이후 0), KRX 원본 7/17~9/10 백필, 달력 보정,
+  재구성 스크립트 가드, CLAUDE.md 규칙 갱신, PIT-A/B 설계서 v1(부록 A·B).
+- 열림: 일별 수집 크론 미설치(12/18 아침 probe 결과로 시각 확정), `dashboard.health` 정지 유지, 재무·공시 수집 정지(설계서 실행 전),
+  보류 E 2개 사(038060·099520), 2027 KRX 휴장일 공지 원문 확인, 연구 경로(2번) 미착수.
+- 다음 세션 시작점: `docs/next-session-kickoff.md`.
