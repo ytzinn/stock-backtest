@@ -9,6 +9,7 @@ after 는 JSON 을 쓰고, 알림이 필요한 줄을 stdout 에 출력한다 (�
   - price_history 가 직전 거래일보다 2거래일 이상 뒤처졌다
   - 수정 이벤트로 과거 행을 조정한 종목이 있다 (종목 수 1줄)
   - 새로 보류된 종목이 있다 (price_hold)
+  - 그날 KRX 거래가 있는데 price_history 행이 없는 활성 종목이 있다 (오류로 기록)
 """
 from __future__ import annotations
 
@@ -34,6 +35,26 @@ TABLES = (
     ('financials_pit', 'available_from', None),
     ('disclosures', 'rcept_dt', None),
 )
+
+
+def price_gaps_on(cur, d: date) -> list[str]:
+    """d 에 KRX 거래(거래량 > 0)가 있는데 price_history 행이 없는 활성 종목 (활성 보류 제외).
+
+    2026-12-17 전수 검사에서 0011T0·047820 이 거래가 있는 날 가격 행 없이 지나간 것을 찾았다 —
+    stocks 미등록 등 수집 범위 결함은 오류 없이 조용히 지나간다. 매일 그날 기준으로 확인한다.
+    """
+    cur.execute(
+        """
+        SELECT k.ticker FROM krx_daily_ohlcv k
+        JOIN stocks s ON s.ticker = k.ticker AND s.is_excluded = FALSE
+        WHERE k.date = %s AND k.volume > 0
+          AND NOT EXISTS (SELECT 1 FROM price_history p WHERE p.ticker = k.ticker AND p.date = k.date)
+          AND NOT EXISTS (SELECT 1 FROM price_hold h WHERE h.ticker = k.ticker AND h.resolved_at IS NULL)
+        ORDER BY k.ticker
+        """,
+        (d,),
+    )
+    return [r[0] for r in cur.fetchall()]
 
 
 def _state(cur) -> dict:
@@ -82,9 +103,13 @@ def after(state_path: str, end: date, errors: list[str]) -> list[str]:
             WHERE h.resolved_at IS NULL GROUP BY h.ticker ORDER BY h.ticker""")
         holds_list = [{'ticker': t, 'since': str(s_), 'reason': r, 'price_last_date': str(pl) if pl else None}
                       for t, s_, r, pl in cur.fetchall()]
+        gaps = price_gaps_on(cur, end)
         cur.execute('SELECT COUNT(*) FROM stock_listing_events WHERE id > %s', (b['stock_listing_events']['max_id'],))
         tables['stock_listing_events']['rows_added'] = cur.fetchone()[0]
 
+    if gaps:
+        errors = errors + [f'가격 결측 {len(gaps)}종목 ({end}, KRX 거래 있음·price_history 없음·보류 아님): '
+                           + ', '.join(gaps[:10])]
     last = date.fromisoformat(tables['price_history']['last_date'])
     lag = len(sessions(last, end)) - 1 if end > last else 0
     doc = {
@@ -99,6 +124,7 @@ def after(state_path: str, end: date, errors: list[str]) -> list[str]:
                        '수익률 0·상폐·정지로 해석하지 말 것 (연구 run_meta 에 그대로 옮길 것)',
             'tickers': holds_list,
         },
+        'price_gaps_end': gaps,
         'tables': tables, 'errors': errors,
         'note': 'financials_pit·disclosures 수집은 정지 중 (PIT-A/B 설계서 처리 전, 2026-12-17)',
     }
