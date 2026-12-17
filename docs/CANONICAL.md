@@ -88,6 +88,9 @@ Sharpe·MDD 의 SSOT 는 일별 NAV 다 (SPEC_13 §9-1). 구간 지표는 엔진
 | `MOMENTUM-DRIFT-016600` | medium | 상폐되지 않은 종목 하나의 모멘텀 판정이 두 구간에서 바뀌었다. 같은 코드·같은 섀도우 DB 로 며칠 간격을 두고 tape 을 재생성했을 때 드러났고, 편입 종목은 전 구간 동일해 성과 수치는 움직이지 않았다. 등재 기준선에 이미 반영된 상태다. 모멘텀은 가격 이력에 의존하므로 소스가 과거를 회수하는 중이라면 같은 유형이 더 있을 수 있다 — 데이터 지평 절의 세 번째 축이 활성이라는 신호일 수 있으나 실측하지 않았다. 원인 규명 전에는 재현성 주장을 종목 단위로 하지 마라. 2026-08-29 재현 대조에서 같은 지문이 다시 나왔다 — 수익률은 안 움직이는데 필터 통과 개수만 최근 구간에서 감소했다. 한 건일 가능성이 있으나 확인하지 않았다. 그 관측은 ABLATION-REPRO-DRIFT-2024 로 따로 등재했다. 두 항목이 같은 원인인지도 아직 모른다 — 같다고 가정하고 한쪽만 규명하지 마라. | `experiments/runs/2026.08.29._PLUMBING.md` |
 | `DOTENV-CWD-SILENT-5433` | high | 워크트리 밖(예 /tmp)에서 실행된 스크립트는 load_dotenv 가 그 워크트리의 .env 를 찾지 못하고, get_connection 이 선언 없이 운영 DB 기본값으로 붙는다. 섀도우 실험 중 운영 DB 에 접속하는 경로이며, 실패하지 않고 조용히 성공하기 때문에 결과가 오염돼도 드러나지 않는다. 2026-08-25 에 assert 로 한 번 걸렸다. 기본값을 두지 말고 미설정 시 예외를 던지게 하는 것이 근본 대책이다. | `ingest/connection.py` |
 | `RF-ERP-SENS` | low | 할인율 r 이 고정값이라 출처가 불명확하고, 저금리 구간에서 기업가치를 과대 추정할 위험이 있다. 민감도 분석 미실시. | `docs/설계/SPEC_04_models.md` |
+| `PIT-A` | high | FY/H1 사업연도를 보고서명의 (YYYY.MM) 이 아니라 접수월로 분류한다. 전년도 사업보고서의 사후 정정분이 7월 이후 접수되면 당해 연도 FY 로 들어가 financials_pit.available_from(= MIN(rcept_dt)) 이 결산기말보다 앞서는 행이 생긴다. 분기보고서는 이미 (YYYY.MM) 기준으로 고쳐져 있고 FY/H1 만 남았다. 발견 경위 DATA_PROBE_02b (research/disclosure-events, 6ac0621). 의심 위치 ingest/dart_ingest.py _upsert_disclosures 의 연도 역산 분기, pit_loader.resolve_dates. 수정 보류 — 영향 진단(diag/pit-fy-h1) 선행. | `docs/설계/DIAG_PIT_FYH1_prereg.md` |
+| `PIT-B` | high | Q1/Q3 에는 정정 추적이 없다. disclosures.is_amendment 표시와 original_amount 가 비어 있어, 값은 정정 후 최종본인데 available_from 은 최초 제출일로 붙는다. 발견 경위 DATA_PROBE_02b (research/disclosure-events, 6ac0621). 의심 위치 ingest/amendment_checker.py 대상 조건(FY/H1 한정), disclosures.is_amendment 산출 경로, pit_loader.resolve_dates. 수정 보류 — 영향 진단(diag/pit-fy-h1) 선행. | `docs/설계/DIAG_PIT_FYH1_prereg.md` |
+| `PIT-REISSUE` | high | 이 파일의 성적·게이트 판정과 SPEC_15 결론은 재발행 전까지 보류다. DIAG-PIT-FYH1 해석표 1행(덮어쓰기 S1 + 유니버스 도달 있음)이 적용돼 기존 IC·FM·게이트 결과에 lookahead 오염이 확인됐다. PIT-A·PIT-B 수정 후 전면 재발행으로 해소한다. (2026-12-17 사용자 승인) | `docs/설계/DIAG_PIT_FYH1_report.md` |
 
 이 표의 원본은 `docs/open_issues.yaml` 이다. 거기를 고쳐라.
 
@@ -102,4 +105,4 @@ Sharpe·MDD 의 SSOT 는 일별 NAV 다 (SPEC_13 §9-1). 구간 지표는 엔진
 | `experiments/daily_nav/summary.json` | eb08ccb446ea00a1 |
 | `experiments/robustness/gate_results_F_pbr_ma200_n13.json` | 98120b9ca6844ccc |
 | `experiments/live/dryrun/manifest.yaml` | 7f3064fff5799ce0 |
-| `docs/open_issues.yaml` | 6724ad0a6a15cdfa |
+| `docs/open_issues.yaml` | e6faf0ef7fba0906 |

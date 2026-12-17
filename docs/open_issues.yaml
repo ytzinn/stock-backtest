@@ -217,3 +217,12 @@ issues:
              disclosures.is_amendment 산출 경로, pit_loader.resolve_dates.
              수정 보류 — 영향 진단(diag/pit-fy-h1) 선행.
     ref: docs/설계/DIAG_PIT_FYH1_prereg.md
+
+  - id: PIT-REISSUE
+    status: blocked
+    severity: high
+    summary: 이 파일의 성적·게이트 판정과 SPEC_15 결론은 재발행 전까지 보류다. DIAG-PIT-FYH1
+             해석표 1행(덮어쓰기 S1 + 유니버스 도달 있음)이 적용돼 기존 IC·FM·게이트 결과에
+             lookahead 오염이 확인됐다. PIT-A·PIT-B 수정 후 전면 재발행으로 해소한다.
+             (2026-12-17 사용자 승인)
+    ref: docs/설계/DIAG_PIT_FYH1_report.md
