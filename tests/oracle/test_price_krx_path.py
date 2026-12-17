@@ -172,3 +172,11 @@ def test_missed_days_are_backfilled_on_next_run():
     assert date(2026, 12, 25) not in got and date(2026, 12, 31) not in got
     assert got[0] == date(2026, 12, 24) and got[-1] == date(2027, 1, 4)
     assert PI.days_to_collect(date(2026, 12, 16), date(2026, 12, 16)) == []
+
+
+def test_extra_holiday_not_a_session():
+    """exchange_calendars 가 모르는 휴장(2026-07-17)은 거래일 목록에서 빠진다 — 수집이 0행으로 멈추지 않게."""
+    pytest.importorskip('exchange_calendars')
+    from ingest.calendar_kr import sessions
+    got = sessions(date(2026, 7, 16), date(2026, 7, 20))
+    assert got == [date(2026, 7, 16), date(2026, 7, 20)]
