@@ -5,12 +5,22 @@ KRX 상장 스냅샷 기반으로 stocks 테이블 재구성 + DART 관련 테�
 krx_listing_snapshots에 없는 ticker는 stocks에서 제거.
 스팩·ETF·리츠 등 제외 패턴은 universe_loader._is_excluded() 재사용.
 
+⚠️ **파괴적이다** — financials·financials_pit·disclosures·universe_gate_pit 등 재무 테이블을 TRUNCATE 하고
+stocks 를 비운 뒤 krx_listing_snapshots 에 있는 종목만 다시 넣는다. 스냅샷 이후 상장 종목은 지워진다
+(2026-05 0011T0 이 이 방식으로 수집 대상에서 빠진 것으로 추정 — DECISIONS.md 2026-12-17).
+일별 종목 갱신은 `ingest.stock_master_ingest`(추가만)를 쓴다. 크론·다른 스크립트에서 호출하지 않는다.
+
+`[가드 2026-12-17 사용자 승인]` 실제 실행은 `--i-understand-this-wipes-financials` 플래그 **와**
+대화형 터미널에서 확인 문구 입력이 모두 있어야 한다. 하나라도 없으면 DB 에 접속하기 전에 종료한다.
+`--dry-run` 은 DB 를 바꾸지 않으므로 가드 없이 실행된다.
+
 실행:
-    python -m scripts.rebuild_stocks_from_krx
     python -m scripts.rebuild_stocks_from_krx --dry-run   # DB 변경 없이 통계만 출력
+    python -m scripts.rebuild_stocks_from_krx --i-understand-this-wipes-financials   # 확인 문구 입력 요구
 """
 import argparse
 import logging
+import sys
 
 from ingest.connection import db_conn
 from ingest.logging_config import configure_logging
@@ -179,8 +189,36 @@ def main() -> None:
     )
     parser.add_argument('--dry-run', action='store_true',
                         help='DB 변경 없이 통계만 출력')
+    parser.add_argument('--i-understand-this-wipes-financials', dest='wipe_ok', action='store_true',
+                        help='재무 테이블 TRUNCATE + stocks 재구성을 이해했다는 명시 (대화형 확인도 필요)')
     args = parser.parse_args()
+    if not args.dry_run:
+        confirm_destructive(args.wipe_ok)
     rebuild_stocks(dry_run=args.dry_run)
+
+
+CONFIRM_PHRASE = 'WIPE FINANCIALS'
+
+
+def confirm_destructive(flag: bool, stdin=None, out=None) -> None:
+    """파괴적 실행 가드. 플래그와 대화형 확인 문구가 모두 있어야 반환한다. 아니면 SystemExit(2).
+
+    DB 접속 전에 호출된다 — 비대화형(크론·파이프·nohup)에서는 플래그가 있어도 진행하지 않는다.
+    """
+    stdin = stdin or sys.stdin
+    out = out or sys.stderr
+    if not flag:
+        print('거부: 이 스크립트는 재무 테이블을 TRUNCATE 하고 stocks 를 재구성한다. '
+              '--i-understand-this-wipes-financials 를 명시하라 (통계만은 --dry-run).', file=out)
+        raise SystemExit(2)
+    if not stdin.isatty():
+        print('거부: 대화형 터미널이 아니다 — 확인 문구를 받을 수 없어 진행하지 않는다.', file=out)
+        raise SystemExit(2)
+    print(f'재무 테이블 {", ".join(_TRUNCATE_ORDER)} 과 stocks 를 비운다. 진행하려면 "{CONFIRM_PHRASE}" 를 입력:',
+          file=out, flush=True)
+    if stdin.readline().strip() != CONFIRM_PHRASE:
+        print('거부: 확인 문구 불일치.', file=out)
+        raise SystemExit(2)
 
 
 if __name__ == '__main__':
