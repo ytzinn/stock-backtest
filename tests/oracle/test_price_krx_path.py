@@ -175,8 +175,10 @@ def test_missed_days_are_backfilled_on_next_run():
 
 
 def test_extra_holiday_not_a_session():
-    """exchange_calendars 가 모르는 휴장(2026-07-17)은 거래일 목록에서 빠진다 — 수집이 0행으로 멈추지 않게."""
+    """제헌절(2026년부터 매년 07-17)은 거래일 목록에서 빠진다 — 2026 이전은 그대로 거래일."""
     pytest.importorskip('exchange_calendars')
-    from ingest.calendar_kr import sessions
-    got = sessions(date(2026, 7, 16), date(2026, 7, 20))
-    assert got == [date(2026, 7, 16), date(2026, 7, 20)]
+    from ingest.calendar_kr import is_extra_holiday, sessions
+    assert sessions(date(2026, 7, 16), date(2026, 7, 20)) == [date(2026, 7, 16), date(2026, 7, 20)]
+    assert date(2028, 7, 17) not in sessions(date(2028, 7, 14), date(2028, 7, 18))      # 월요일
+    assert date(2025, 7, 17) in sessions(date(2025, 7, 16), date(2025, 7, 18))          # 재지정 전
+    assert is_extra_holiday(date(2031, 7, 17)) and not is_extra_holiday(date(2025, 7, 17))
