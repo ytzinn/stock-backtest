@@ -218,3 +218,26 @@ def test_gate_status_amended_boundary(use_test_conn, make_stock):
     d = date(2024, 3, 5)
     assert load_gate_passed_tickers(conn, d - timedelta(days=1), report_type='Q3') == []
     assert load_gate_passed_tickers(conn, d, report_type='Q3') == ['GTE001']
+
+
+def test_period_flags_mark_non_standard_keys_without_changing_status(use_test_conn, make_stock):
+    """§3.6·부록 A: 비12월 결산 키는 플래그만 — status 는 그대로."""
+    conn = use_test_conn
+    make_stock('NDC001')
+    with conn.cursor() as cur:
+        cur.execute("UPDATE stocks SET fscl_month = 12 WHERE ticker = 'NDC001'")
+    _disc(conn, 'NDC001', [
+        ('N1', '사업보고서 (2016.06)', '20160928'),     # 결산월 변경 법인 (진단 042370 유형)
+        ('N2', '사업보고서 (2017.12)', '20180330'),
+    ])
+    for y in (2016, 2017):
+        for acct, amt in [('자본총계', 100.0), ('자산총계', 300.0), ('부채총계', 200.0),
+                          ('매출액', 50.0), ('영업이익', 5.0)]:
+            _fin(conn, 'NDC001', y, 'FY', acct, amt)
+    dq_gate.evaluate_ticker('NDC001', rewrite_reason=R)
+    with conn.cursor() as cur:
+        cur.execute("SELECT year, status, flags FROM universe_gate_pit ORDER BY year")
+        rows = cur.fetchall()
+    assert [r[1] for r in rows] == ['PASS', 'PASS']
+    assert 'P06:key_period_month:06' in rows[0][2] and 'P07:fscl_meta_mismatch' in rows[0][2]
+    assert not any(f.startswith('P06') for f in rows[1][2]) and 'P07:fscl_meta_mismatch' in rows[1][2]

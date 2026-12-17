@@ -129,9 +129,12 @@ def run_dq_gate(ticker: str, year: int, report_type: str,
                 accounts_cur_amended: dict | None = None,
                 accounts_prev_amended: dict | None = None,
                 amendment_from=None,
-                conn=None) -> None:
+                conn=None,
+                extra_flags: list[str] | None = None) -> None:
     """
     단일 (ticker, year, report_type) DQ Gate 판정 → universe_gate_pit upsert.
+
+    extra_flags: 판정에 영향 없는 표시 (예: period_flags 의 P06~P08). flags 뒤에 붙는다.
 
     accounts_cur:  해당 기간 계정 딕셔너리 {account_nm: amount}
                    ※ PIT 계약: _load_accounts()가 주는 **최초 공시값** 기준이어야 한다
@@ -144,6 +147,7 @@ def run_dq_gate(ticker: str, year: int, report_type: str,
     conn: 주입 시 그 커넥션으로 upsert (테스트·배치 재사용). None이면 자체 db_conn.
     """
     reject_reasons, flags = _verdict(accounts_cur, accounts_prev, report_type)
+    flags = flags + list(extra_flags or [])
     status = 'REJECT' if reject_reasons else 'PASS'
 
     if accounts_cur_amended is not None:
@@ -233,6 +237,56 @@ def _load_amendment_from(cur, ticker: str, year: int, report_type: str):
     return row[0] if row else None
 
 
+# 보고서 종류별 12월 결산 기준 기간월 (설계서 v1 §3.6·부록 A)
+STANDARD_PERIOD_MONTH = {'FY': 12, 'H1': 6, 'Q1': 3, 'Q3': 9}
+
+
+def period_flags(cur, ticker: str, year: int, report_type: str) -> list[str]:
+    """비12월 결산·결산월 변경 표시 — **판정에 쓰지 않는다** (1단계 = 플래그만, 사용자 결정 4).
+
+    설계서 §9-2 세 정의를 키 단위로 붙인다 (부록 A.1 민감도의 제외 정의 = 셋의 합집합):
+      P06:key_period_month:<mm>  그 키 공시(연장신고서 제외)의 보고서 기간월 ≠ 표준월
+      P07:fscl_meta_mismatch     stocks.fscl_month = 12 인데 사업보고서 기간월 12 아닌 공시 존재
+      P08:fscl_month:<m>         stocks.fscl_month ≠ 12 (정적 비12월, NULL 은 표시 안 함)
+    disclosure_periods(v14) 가 원천이다.
+    """
+    out: list[str] = []
+    cur.execute(
+        """
+        SELECT DISTINCT p.period_month
+        FROM disclosures d JOIN disclosure_periods p USING (rcept_no)
+        WHERE d.ticker = %s AND d.year = %s AND d.report_type = %s
+          AND p.period_month IS NOT NULL
+          AND COALESCE(d.report_nm, '') NOT LIKE '%%연장신고서%%'
+        ORDER BY 1
+        """,
+        (ticker, year, report_type),
+    )
+    std = STANDARD_PERIOD_MONTH[report_type]
+    for (mm,) in cur.fetchall():
+        if mm != std:
+            out.append(f'P06:key_period_month:{mm:02d}')
+    cur.execute(
+        """
+        SELECT s.fscl_month,
+               EXISTS (SELECT 1 FROM disclosures d JOIN disclosure_periods p USING (rcept_no)
+                       WHERE d.ticker = s.ticker AND d.report_type = 'FY'
+                         AND p.period_month IS NOT NULL AND p.period_month <> 12
+                         AND COALESCE(d.report_nm, '') NOT LIKE '%%연장신고서%%')
+        FROM stocks s WHERE s.ticker = %s
+        """,
+        (ticker,),
+    )
+    row = cur.fetchone()
+    if row:
+        fscl, fy_non12 = row
+        if fscl == 12 and fy_non12:
+            out.append('P07:fscl_meta_mismatch')
+        if fscl is not None and fscl != 12:
+            out.append(f'P08:fscl_month:{fscl}')
+    return out
+
+
 def evaluate_ticker(ticker: str, *, rewrite_reason: str) -> None:
     """단일 종목 전기간 DQ Gate 판정. universe_gate_pit 기존 행을 다시 쓴다.
 
@@ -253,13 +307,15 @@ def evaluate_ticker(ticker: str, *, rewrite_reason: str) -> None:
         for year, report_type in periods:
             first, amended = _load_accounts(cur, ticker, year, report_type)
             amend_from     = _load_amendment_from(cur, ticker, year, report_type)
+            pflags         = period_flags(cur, ticker, year, report_type)
             is_prev = (prev_year == year - 1)
             run_dq_gate(ticker, year, report_type, first,
                         accounts_prev=prev_first if is_prev else None,
                         accounts_cur_amended=amended,
                         accounts_prev_amended=prev_amended if is_prev else None,
                         amendment_from=amend_from,
-                        conn=conn)
+                        conn=conn,
+                        extra_flags=pflags)
             if report_type == 'FY':
                 prev_first   = first
                 prev_amended = amended

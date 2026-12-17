@@ -28,7 +28,8 @@ CREATE TABLE stocks (
     ticker          TEXT PRIMARY KEY,
     corp_name       TEXT NOT NULL,
     is_excluded     BOOLEAN DEFAULT FALSE,
-    listed_date     DATE
+    listed_date     DATE,
+    fscl_month      INTEGER            -- 결산월 (dq_gate.period_flags, 2026-12-17)
 );
 
 CREATE TABLE stock_listing_events (
