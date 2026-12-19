@@ -21,10 +21,11 @@ $PSQL < scripts/pitfix/sql/prod/audit_b2.sql
 step "§3.2 재분류"
 $PY scripts.pit_reclassify_disclosures --apply --confirm-db backtest:5433 --rewrite-reason pit_reclassify --json "$W/s32_changes.json"
 step "§3.3 목록 대조"
-$PY s33_listscan || { echo "STOP: s33 rc=$?"; exit 12; }
+$PY s33_listscan > "$W/s33.log" 2>&1 || { echo "STOP: s33 rc=$?"; tail -3 "$W/s33.log"; exit 12; }
+grep -v " INFO " "$W/s33.log" | tail -2
 step "부록 B.3 판정·재추출 (b2_rows)"
-$PY b3_judge --apply --table=pitfix_audit.b2_rows | tail -2
-grep -q "QUOTA 020" "$W"/logs/*.log 2>/dev/null && { echo "STOP: 020"; exit 13; } || true
+$PY b3_judge --apply --table=pitfix_audit.b2_rows > "$W/b3.log" 2>&1; grep -v " INFO " "$W/b3.log" | tail -2
+grep -q "QUOTA 020" "$W/b3.log" && { echo "STOP: 020 in b3"; exit 13; } || true
 step "§3.4 원본 복구 (2샤드)"
 $PY s34_recover --shard=0/2 > "$W/s34_s0.log" 2>&1 & P0=$!
 $PY s34_recover --shard=1/2 > "$W/s34_s1.log" 2>&1 & P1=$!
@@ -34,7 +35,8 @@ step "§3.5 재빌드·게이트 (1차)"
 $PY s35_run
 $PSQL < scripts/pitfix/sql/prod/audit_b3x.sql
 step "부록 B.3 확장 판정·재추출 (b3x_rows)"
-$PY b3_judge --apply --table=pitfix_audit.b3x_rows | tail -2
+$PY b3_judge --apply --table=pitfix_audit.b3x_rows > "$W/b3x.log" 2>&1; grep -v " INFO " "$W/b3x.log" | tail -2
+grep -q "QUOTA 020" "$W/b3x.log" && { echo "STOP: 020 in b3x"; exit 13; } || true
 step "§3.5 재빌드·게이트 (2차)"
 $PY s35_run
 step "적용 끝"
