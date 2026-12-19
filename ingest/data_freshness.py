@@ -117,9 +117,11 @@ def after(state_path: str, end: date, errors: list[str]) -> list[str]:
                 cur.execute(f'SELECT COUNT(*) FROM {t} WHERE {tcol} >= %s AND {dcol} <= %s', (t0, prev_last))
                 rec['past_rows_rewritten'] = cur.fetchone()[0]
             tables[t] = rec
-        cur.execute('SELECT COUNT(DISTINCT ticker) FROM price_history WHERE updated_at >= %s AND date <= %s',
+        cur.execute('SELECT DISTINCT ticker FROM price_history WHERE updated_at >= %s AND date <= %s ORDER BY 1',
                     (t0, b['price_history']['last_date']))
-        rescaled = cur.fetchone()[0]
+        rescaled_tickers = [r[0] for r in cur.fetchall()]
+        rescaled = len(rescaled_tickers)
+        rescaled_events = rescale_events(cur, rescaled_tickers, b['price_history']['last_date'], end)
         cur.execute('SELECT ticker, since, reason FROM price_hold WHERE created_at >= %s ORDER BY ticker', (t0,))
         new_holds = [(r[0], str(r[1]), r[2]) for r in cur.fetchall()]
         cur.execute("""
@@ -142,6 +144,7 @@ def after(state_path: str, end: date, errors: list[str]) -> list[str]:
         'run_started_at': t0, 'target_end': str(end),
         'price_lag_sessions': lag,
         'price_tickers_rescaled': rescaled,
+        'price_rescaled': [{'ticker': t, 'date': d_, 'factor': f} for t, d_, f in rescaled_events],
         'price_holds_active': a['_holds_active'], 'price_holds_new': new_holds,
         'price_holds': {
             'meaning': '가격 결측(데이터 보류) — 수정계수 이상으로 적재를 멈춘 종목. '
@@ -158,16 +161,45 @@ def after(state_path: str, end: date, errors: list[str]) -> list[str]:
     tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding='utf-8')
     os.replace(tmp, OUT)
 
+    return run_messages(errors, lag, last, end, rescaled_tickers, rescaled_events, new_holds)
+
+
+def rescale_events(cur, tickers: list[str], prev_last: str, end: date) -> list[tuple[str, str, str]]:
+    """이번 실행에서 과거 행이 바뀐 종목의 수정 이벤트 (ticker, 날짜, 계수 문자열). 계수 = 기준가 ÷ 직전 KRX 종가."""
+    if not tickers:
+        return []
+    cur.execute(
+        """
+        SELECT ticker, date, base_price / prev_close FROM (
+            SELECT ticker, date, base_price,
+                   LAG(close) OVER (PARTITION BY ticker ORDER BY date) AS prev_close
+            FROM krx_daily_ohlcv WHERE ticker = ANY(%s) AND date <= %s
+              AND date >= %s::date - 30) x
+        WHERE date > %s AND prev_close IS NOT NULL AND base_price <> prev_close
+        ORDER BY ticker, date
+        """,
+        (tickers, end, prev_last, prev_last),
+    )
+    return [(t, str(d_), f'{f:.6f}') for t, d_, f in cur.fetchall()]
+
+
+def run_messages(errors: list[str], lag: int, last: date, end: date, rescaled_tickers: list[str],
+                 rescaled_events: list[tuple[str, str, str]], new_holds: list[tuple[str, str, str]]) -> list[str]:
+    """알림 본문 줄들 (머리말은 ingest.alerts 가 붙인다). 종목은 코드로 적는다 — 형식은 tests/oracle/test_alerts.py."""
     msgs = []
     if errors:
         msgs.append('수집 실패: ' + ' / '.join(errors)[:300])
     if lag >= 2:
         msgs.append(f'가격 갱신 지연: 마지막 {last}, 목표 {end} 대비 {lag}거래일')
-    if rescaled:
-        msgs.append(f'수정주가 조정 {rescaled}종목')
+    if rescaled_tickers:
+        ev = {}
+        for t, d_, f in rescaled_events:
+            ev.setdefault(t, []).append(f'{d_} ×{f}')
+        msgs.append(f'수정주가 조정 {len(rescaled_tickers)}종목: ' +
+                    ', '.join(f"{t}({'; '.join(ev[t])})" if t in ev else t for t in rescaled_tickers[:8]))
     if new_holds:
         msgs.append(f'가격 보류 신규 {len(new_holds)}종목: ' +
-                    ', '.join(f'{t}({r})' for t, _, r in new_holds[:8]))
+                    ', '.join(f'{t}({d_} {r})' for t, d_, r in new_holds[:8]))
     return msgs
 
 
