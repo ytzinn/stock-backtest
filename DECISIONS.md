@@ -205,3 +205,24 @@
 - 열림: 일별 수집 크론 미설치(12/18 아침 probe 결과로 시각 확정), `dashboard.health` 정지 유지, 재무·공시 수집 정지(설계서 실행 전),
   보류 E 2개 사(038060·099520), 2027 KRX 휴장일 공지 원문 확인, 연구 경로(2번) 미착수.
 - 다음 세션 시작점: `docs/next-session-kickoff.md`.
+
+## 2026-12-19 — 일별 수집 크론 설치 (재시도 방식)
+
+- 2026-12-19 | 확인 | 12/18 krx_probe(basDd=20261217): 07:00 KST 0행, 08:00·08:30 KST ReadTimeout(30초) → 고정 시각을 정할 근거 부족.
+- 2026-12-19 | 사용자 승인 | 고정 시각 대신 재시도 방식(`885c388`): 거래일 다음 날 09:30 KST 시작, 화~토.
+  `ingest.krx_ready done` — `status/data_freshness.json` 의 `target_end >= end` 이고 `errors = []` 이면 조용히 종료.
+  `ingest.krx_ready probe` — end 하루치 KOSPI·KOSDAQ 각 1회 조회, 두 시장 모두 행이 있어야 게시. 0행·timeout·연결 실패·HTTP 5xx 는
+  미게시로 보고 30분마다 재시도(시도 시각 = 시작 + k×30분 고정), 다음 시도가 12:00 KST 를 넘으면 실패 알림. 4xx·응답 형식 오류는 즉시 실패 알림.
+  대기 중에는 잠금을 잡지 않는다. 시도마다 결과를 `logs/daily_ingest.log` 에 한 줄씩 기록.
+- 2026-12-19 | 확인 | 서버 시간대 Etc/UTC, cron = Debian `cron` 3.0pl1 — man crontab(5)상 CRON_TZ 미지원(TZ 는 명령 환경에만 적용).
+  → crontab 은 UTC 로 적음: `30 0 * * 2-6` (= 09:30 KST, KST·UTC 요일 동일).
+- 2026-12-19 | 사용자 승인 | crontab 설치: 백업 `~/backups/crontab_before_resume_20261219.txt`. `#PAUSED-20261106` 가격·시총·상장폐지 3줄과
+  `OPS-CRON-001` 주석 삭제, `30 0 * * 2-6 /opt/stock-backtest/ops/daily_ingest.sh` 한 줄 추가. `dashboard.health` 줄은 주석 유지,
+  재무·공시 수집은 넣지 않음(정지 유지). 다른 줄(DB 백업·project-management) 불변.
+- 2026-12-19 | 실행 | 수동 1회 실행(09:43:39 KST 시작): 게시 확인 시도 1회 만에 성공(09:43:44 KST, KOSPI 934행·KOSDAQ 1,838행),
+  12/17·12/18 2개 거래일 수집, 09:44:10 KST 종료, 오류 0건. `data_freshness`: target_end 2026-12-18, price_lag_sessions 0,
+  price_gaps_end [], errors [], 가격 추가 5,353행·과거 재작성 6,302행(수정 이벤트 014130 계수 0.774380·024850 계수 0.952601, 각 3,151행),
+  시총·KRX 원본·스냅샷 각 5,543행 추가. 신규 종목 1개(0012G0 다비오, 12/18 상장). 신규 보류 2종목: 021040·021045
+  (after_suspension, 계수 2.000000) → 활성 보류 4종목. 이력 끊김 분기: 대상 0종목으로 미실행(관련 oracle 테스트 서버 통과).
+  알림: 수정주가 조정·신규 보류 메시지 전송(전송 실패 기록 없음). 실행 뒤 `krx_ready done --end 20261218` = 수집됨.
+- 2026-12-19 | 일정 | 다음 자동 실행 2026-12-22(화) 09:30 KST, end = 2026-12-21.
