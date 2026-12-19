@@ -1,4 +1,4 @@
-"""결정 4 (2026-12-19 사용자 승인): 진단 DIAG_PIT_FYH1 §4-3 실질 확인을 새 해석기로 재측정 — 읽기 전용.
+﻿"""결정 4 (2026-12-19 사용자 승인): 진단 DIAG_PIT_FYH1 §4-3 실질 확인을 새 해석기로 재측정 — 읽기 전용.
 
 진단 원 산출물(/tmp/diag_pit/api_verify2_a.json)이 사라져 표본을 진단 보고서 정의로 재구성한다.
   - 입력: 등록 산출물(BASELINES.json shadow_20260819) — 보유 F_pbr_ma200_n13_holdings.json, L3ᴿ panel_F_pbr_ma200_n13_L3R.parquet
@@ -44,7 +44,7 @@ def old_parser():
     src = subprocess.run(['git', 'show', '9571fbb:ingest/xbrl_mapper.py'], capture_output=True, text=True, check=True).stdout
     f = P.WORK / 'old_xbrl_mapper_9571fbb.py'; f.write_text(src)
     spec = importlib.util.spec_from_file_location('old_xbrl_mapper_9571fbb', f)
-    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    m = importlib.util.module_from_spec(spec); __import__('sys').modules[spec.name] = m; spec.loader.exec_module(m)
     return m
 
 
