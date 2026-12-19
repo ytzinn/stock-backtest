@@ -1,4 +1,7 @@
-# 결정 메모 — 안정성 필터 결측 처리(fail-closed) 선택지 (재발행 전 사용자 선택)
+# 결정 메모 — 안정성 필터 결측 처리(fail-closed) 선택지
+
+> **결정 (2026-12-19 사용자 승인)**: 주 결과 = **O2**, 민감도 1회 = **O1**. 재발행 때 부록 A(비12월 제외 민감도)와 같은 형식으로 나란히 보고.
+> 일부 결측 정의 = 아래 O2 정의 그대로(당기 키 차입 계정 중 원본 미상으로 제외된 것이 있으면 R2 판정 불가 → 탈락). 구현은 재발행 세션 — 이번 세션은 기록만.
 
 > 2026-12-19 사용자 지시 4. **코드 수정 없음** — 측정만. 측정: `scripts/pitfix/measure_policy.py`(커밋 `666651c`), 임시 DB `pitfix_scratch`
 > (PIT-A/B 2단계 적용 후 상태), 19개 리밸런싱일(SPEC15_T19 날짜), 채택안 F_pbr_ma200 n=13. 결과 원본: 서버 `~/.ingest_work/pitfix/measure_policy.json`.
@@ -76,3 +79,25 @@
 | 1 | 주 결과의 결측 정책 | O0 유지 / O2 / O1 / O3 |
 | 2 | 비교 실행 | 주 결과 외 다른 안을 민감도 1회로 같이 낼지 |
 | 3 | 일부 결측 정의 | O2 정의(원본 미상 제외분만) 그대로 / 다른 정의 |
+
+---
+
+## 5. 구현 제안 (재발행 세션용, 2026-12-19) — 기본값 불변, 태그·설정으로 켠다
+
+5.1. 원칙
+- `CURRENT_INSUFFICIENT_POLICY`·`StabilityFilter` 기본 동작은 **바꾸지 않는다** → 기존 태그·특성화 baseline 이 그대로 재현된다
+- 새 동작은 ablation 설정 키로만 켠다 → 태그 이름에 드러나 비교 조건이 섞이지 않는다 (`docs/TAG_MATRIX.md` 짝 대조군)
+
+5.2. 설정 키 (안)
+- `stability_partial_borrow`: `'ignore'`(기본, 현행) | `'insufficient'`(O2) — `StabilityFilter(partial_borrow=...)` 생성자 인자, 기본값 `'ignore'`
+- `stability_on_insufficient`: 규칙별 dict, 생략 시 `CURRENT_INSUFFICIENT_POLICY` (O1 은 R1·R2·R5·R6 = `'reject'`)
+- `build_ablation_pipeline` 이 두 키를 읽어 `StabilityFilter` 에 넘긴다 (지금 `stability_rules` 를 넘기는 자리)
+
+5.3. O2 판정에 필요한 입력
+- "원본 미상으로 제외된 차입 계정" 은 `pit_data` dict 만으로는 알 수 없다(로더가 행을 빼므로)
+- `data_access.load_pit_by_year`/`load_pit_series_ttm` 이 키별 제외 계정 집합을 함께 돌려주는 선택 인자(`with_excluded=True`) → 파이프라인이 필터에 전달. 기본 호출 경로의 반환 계약은 불변
+
+5.4. 태그 (안)
+- 주: `F_pbr_ma200_o2` (= F_pbr_ma200 + `stability_partial_borrow='insufficient'`, R2 판정 불가 reject)
+- 민감도: `F_pbr_ma200_o1` (= F_pbr_ma200 + R1·R2·R5·R6 판정 불가 reject)
+- 테스트: oracle — 기본 설정에서 판정이 현행과 비트 단위 동일, O2 설정에서 제외 차입 계정 있는 종목만 R2 판정 불가
