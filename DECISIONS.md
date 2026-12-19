@@ -243,6 +243,22 @@
 - 2026-12-18 | 정지 | 운영 적용 전제 미충족: 서버 crontab 에 `ops/daily_ingest.sh` 줄 없음, `logs/daily_ingest.log` 없음, `data_freshness.json` 2026-12-17T13:03 UTC 그대로
   (02:53 UTC 확인). KRX 시험 07:00 0행, 08:00·08:30 ReadTimeout. → 재백업·flock·§3.2~3.5 운영 적용·결정 4 재측정 안 함. 운영 DB 쓰기 0.
 
+## 2026-12-19 — PIT-A/B 3단계 재개 (사용자 승인) — 운영 적용 직전 권한 차단으로 정지
+
+- 2026-12-19 | 사용자 승인 | 3단계 재개: 전제 재확인 → 재백업·복원 검증 → flock -x → §3.2~3.5 → 임시 DB 대조 → 재빌드·재평가. 5단계 금지.
+  결정 4(진단 수치 재측정)·결측 정책 메모 측정 포함.
+- 2026-12-19 | 확인 | 전제 충족 (00:55 UTC, 읽기만): crontab `30 0 * * 2-6 /opt/stock-backtest/ops/daily_ingest.sh`, `logs/daily_ingest.log`
+  12-19 00:43:41~00:44:10 UTC end=20261218 "오류 0건", `data_freshness.json` generated_at 2026-12-19T00:44:08Z·target_end 2026-12-18·errors []·lag 0.
+  재무·공시 수집 크론 줄 없음, 수집 잠금 비어 있음.
+- 2026-12-19 | 실행 | 재백업 `~/backups/pre_pitfix_prod_20261219/pit_tables.dump`(sha256 `391a6adf…75d7c4`, stocks_aux `06eac7e0…657741`).
+  임시 인스턴스(pitfix_scratch 컨테이너) DB `prodpre_20261219` 복원 → 4개 테이블 지문 일치, 음성 대조 4/4, 롤백 후 일치.
+  12-17 백업을 `pre17_20261217` 로 복원한 지문과 운영 현재 지문 **같음** → 임시 DB 2단계 출발점 = 운영 현재 상태.
+- 2026-12-19 | 정지 | 운영 적용 실행(`flock -x -w 7200 … scripts/pitfix/ops/apply_prod.sh`, 커밋 `715fc6a`)이 Claude Code 자동 모드 권한 분류기에서
+  "Destructive or Unwanted Actions" 로 거부됨. 실행 안 됨(잠금 대기·운영 쓰기 0, 런처 파일도 미전송). 사용자 권한 승인 필요.
+- 2026-12-19 | 측정 | 결측 정책 선택지 O0~O3 (임시 DB, `measure_policy`, 커밋 `666651c`) → `docs/설계/MEMO_stability_insufficient_policy.md`.
+  19개일 합계 보유 교체: O1 118, O2 5, O3 120. L3ᴿ 합 O0 5,643 → O1 2,737.
+- 2026-12-19 | 미실행 | 결정 4 재측정 — 운영 적용 뒤 항목이라 하지 않음. 진단 산출물 `/tmp/diag_pit/` 은 서버에서 사라짐(재측정 시 표본 재구성 필요).
+
 ## 2026-12-17 — 세션 종료 상태
 
 - 완료: KRX 스냅샷·시총(9/11~) 백필, 가격 원천 KRX 공식 전환(9/14~ 교체), 보류 69개 사 해제(남은 E 2), 상장폐지 NaT 수정·적재,
