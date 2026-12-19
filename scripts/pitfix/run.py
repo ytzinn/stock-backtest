@@ -6,6 +6,7 @@
 import os, runpy, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT); os.chdir(ROOT)
+import scripts.pitfix.common  # noqa: E402,F401 — 대상 DB 환경변수·.env 를 어떤 ingest 모듈보다 먼저
 mod = sys.argv[1]
 mod = mod if '.' in mod else f'scripts.pitfix.{mod}'
 sys.argv = [mod] + sys.argv[2:]
